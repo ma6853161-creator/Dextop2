@@ -1,0 +1,238 @@
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt	2026-12-09 00:53:56.825138947 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt	2026-12-09 00:57:17.386343370 +0200
+@@ -1328,9 +1328,9 @@
+     private var blackBerryNavigationRepeater: Runnable? = null
+     private val laptopLegendButtons = mutableListOf<Pair<LaptopKeyTextView, String>>()
+     private var targetDisplayId = -1
+-    private var targetWidth = 1920
+-    private var targetHeight = 1080
+-    private var density = 240
++    @Volatile private var targetWidth = 1920
++    @Volatile private var targetHeight = 1080
++    @Volatile private var density = 240
+     private var secureDisplay = false
+     private var showSystemDecorations = false
+     private var autoOnlySession = false
+@@ -13378,10 +13378,33 @@
+         return restored.get()
+     }
+ 
+-    /** The desktop display as it is now: width, height, and density in dpi. */
++    /** The desktop metrics this service last worked with. */
+     internal fun desktopMetrics(): Triple<Int, Int, Int> = Triple(targetWidth, targetHeight, density)
+ 
+     /**
++     * What the desktop display actually is right now, asked of the display itself. A resize is
++     * asynchronous, so the fields above can lag behind it by a frame or two.
++     */
++    @Suppress("DEPRECATION") // getRealSize and getRealMetrics answer on every Android version.
++    internal fun desktopDisplayMetrics(): Triple<Int, Int, Int> {
++        val display = runCatching {
++            getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(targetDisplayId)
++        }.getOrNull()
++        if (display != null) {
++            val size = android.graphics.Point()
++            val metrics = android.util.DisplayMetrics()
++            runCatching {
++                display.getRealSize(size)
++                display.getRealMetrics(metrics)
++            }
++            if (size.x > 0 && size.y > 0) {
++                return Triple(size.x, size.y, metrics.densityDpi.takeIf { it > 0 } ?: density)
++            }
++        }
++        return Triple(targetWidth, targetHeight, density)
++    }
++
++    /**
+      * Sizes the running desktop for the tablet, the way a fold or an external screen resizes it:
+      * the display and its tasks stay, only the metrics change, so apps lay out for the tablet
+      * instead of being a phone layout scaled up. Returns false when the firmware refuses, and the
+@@ -13414,7 +13437,7 @@
+         }
+         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) work.run()
+         else android.os.Handler(android.os.Looper.getMainLooper()).post(work)
+-        runCatching { finished.await(4, java.util.concurrent.TimeUnit.SECONDS) }
++        runCatching { finished.await(3, java.util.concurrent.TimeUnit.SECONDS) }
+         return applied.get()
+     }
+ 
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt	2026-12-09 00:53:56.825454692 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt	2026-12-09 00:57:19.613176247 +0200
+@@ -32,6 +32,13 @@
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
++        if (WirelessDisplayRuntime.isStreaming) {
++            // This screen is a window on the display being sent, so it must not open while a
++            // picture is flowing. The notification carries the Stop action.
++            Toast.makeText(this, "Sending to the tablet. Stop it from the notification.", Toast.LENGTH_LONG).show()
++            finish()
++            return
++        }
+         setContentView(buildLayout())
+         WirelessDisplayRuntime.attachUi(this)
+         askForNotifications()
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt	2026-12-09 00:53:56.825489638 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt	2026-12-09 00:57:19.612702436 +0200
+@@ -20,7 +20,9 @@
+     private var streamer: XdeskStreamer? = null
+     private var source: WirelessDisplaySource? = null
+     /** True once a picture has actually been sent, so a failed attempt never ends the desktop. */
+-    private var streamReached = false
++    @Volatile private var streamReached = false
++    /** The phone window is handed over once per session, not once per reconnect. */
++    private var phoneTakenOver = false
+     private var wakeLock: PowerManager.WakeLock? = null
+     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+ 
+@@ -44,6 +46,7 @@
+                 val port = intent.getIntExtra(EXTRA_PORT, XdeskWire.PORT)
+                 val name = intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { host }
+                 streamReached = false
++                phoneTakenOver = false
+                 if (host.isBlank()) {
+                     finishWith("No receiver address")
+                     return START_NOT_STICKY
+@@ -92,8 +95,11 @@
+      * gives the desktop a moment to redraw before the first frame.
+      */
+     override fun onStreamStarting() {
++        if (!phoneTakenOver) {
++            phoneTakenOver = true
++            runCatching { source?.takeOverPhone() }
++        }
+         streamReached = true
+-        runCatching { source?.takeOverPhone() }
+         WirelessDisplayRuntime.dismissUi()
+         runCatching { Thread.sleep(STREAM_CLEANUP_MS) }
+     }
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt	2026-12-09 00:53:56.825505664 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt	2026-12-09 00:57:17.388105648 +0200
+@@ -31,6 +31,8 @@
+     }
+     private val dispatcher by lazy { moe.n4tsu.dextop.InputDispatcher(privilegedAccess) }
+     private var attached = false
++    /** The desktop as it was before the tablet touched it, so it can be put back. */
++    private val originalMetrics: Triple<Int, Int, Int> = mirror.desktopMetrics()
+ 
+     /**
+      * Sizes the desktop for the tablet and reports the metrics the desktop has afterwards: the
+@@ -39,11 +41,18 @@
+      */
+     @Synchronized
+     fun prepare(width: Int, height: Int, density: Int): Triple<Int, Int, Int> {
+-        val resized = runCatching { mirror.matchTabletDisplay(width, height, density) }.getOrDefault(false)
+-        // The metrics come from the display itself, never from what we asked for: a resize that
+-        // lands late, or that the firmware refused, must not be assumed to have happened.
+-        if (!resized) runCatching { Thread.sleep(SETTLE_MS) }
+-        val metrics = mirror.desktopMetrics()
++        runCatching { mirror.matchTabletDisplay(width, height, density) }
++        // The metrics come from the display itself, never from what was asked for: a resize that
++        // lands late, or that the firmware refused, must not be assumed to have happened. Poll
++        // until the display reports the size or the budget runs out.
++        val deadline = android.os.SystemClock.elapsedRealtime() + SETTLE_MS
++        var metrics = mirror.desktopDisplayMetrics()
++        while ((metrics.first != width || metrics.second != height) &&
++            android.os.SystemClock.elapsedRealtime() < deadline
++        ) {
++            runCatching { Thread.sleep(POLL_MS) }
++            metrics = mirror.desktopDisplayMetrics()
++        }
+         this.width = metrics.first
+         this.height = metrics.second
+         this.density = metrics.third
+@@ -56,8 +65,14 @@
+     }
+ 
+     /** Gives the phone screen back without ending the desktop, if the window can be rebuilt. */
+-    fun restorePhone(): Boolean =
+-        runCatching { mirror.restorePhoneWindowForTablet() }.getOrDefault(false)
++    fun restorePhone(): Boolean {
++        // Put the desktop back to the size it had before the tablet, or its window would come
++        // back as a 1920x1200 desktop on a phone.
++        runCatching {
++            mirror.matchTabletDisplay(originalMetrics.first, originalMetrics.second, originalMetrics.third)
++        }
++        return runCatching { mirror.restorePhoneWindowForTablet() }.getOrDefault(false)
++    }
+ 
+     /** Mirrors the desktop onto [surface] at the size the receiver asked for. */
+     @Synchronized
+@@ -90,7 +105,8 @@
+     }
+ 
+     private companion object {
+-        /** Long enough for a queued resize to land before the display is asked for its metrics. */
+-        private const val SETTLE_MS = 250L
++        /** How long a queued resize is given to show up in the display's own metrics. */
++        private const val SETTLE_MS = 1_200L
++        private const val POLL_MS = 50L
+     }
+ }
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt	2026-12-09 00:53:56.825562354 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt	2026-12-09 00:57:17.388248831 +0200
+@@ -234,6 +234,16 @@
+                         }
+                     }
+                     XdeskWire.MSG_TOUCH -> handleTouch(frame)
++                    // The receiver's touch-mode handle: this desktop has one way of taking input,
++                    // so answer "cannot switch" as the protocol asks for such an app.
++                    XdeskWire.MSG_TOUCH_MODE -> {
++                        frame.reader().readUnsignedByte()
++                        writer.writeSingleByteMessage(
++                            XdeskWire.MSG_TOUCH_MODE,
++                            XdeskWire.TOUCH_MODE_CANNOT_SWITCH
++                        )
++                        lastSentAt = SystemClock.elapsedRealtime()
++                    }
+                     XdeskWire.MSG_POSITION -> {
+                         val payload = frame.reader()
+                         sink?.pointerPosition(payload.readUnsignedShort(), payload.readUnsignedShort())
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt	2026-12-09 00:53:56.825581087 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt	2026-12-09 00:57:17.388411547 +0200
+@@ -37,6 +37,9 @@
+             // The receiver shows each frame as it is decoded, so B-frames would only add delay.
+             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+             if (android.os.Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 0)
++            // A desktop that is not moving still has to feed the tablet: without this the encoder
++            // emits nothing after the first frame and a still screen can leave the tablet black.
++            runCatching { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_US) }
+         }
+         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+         var created: Surface? = null
+@@ -51,15 +54,6 @@
+         }
+         codec = encoder
+         inputSurface = checkNotNull(created) { "The encoder created no input surface" }
+-        // A desktop that is not moving still has to feed the receiver, or its decoder sits on one
+-        // frame and a KEY_FRAME request has nothing to answer with.
+-        runCatching {
+-            val repeat = Bundle()
+-            // The documented value of MediaCodec.PARAMETER_KEY_REPEAT_PREVIOUS_FRAME_AFTER, used
+-            // as a literal so the build never depends on which SDK that constant sits in.
+-            repeat.putLong("repeat-previous-frame-after", REPEAT_FRAME_US)
+-            encoder.setParameters(repeat)
+-        }
+     }
+ 
+     fun start() {
+diff -ruN '--exclude=.git' vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt
+--- vcheck/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt	2026-12-09 00:53:56.825590513 +0200
++++ Dextop/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt	2026-12-09 00:57:17.388325428 +0200
+@@ -79,6 +79,9 @@
+     const val INPUT_MODE_DESKTOP = 1
+     const val INPUT_MODE_ANDROID_TOUCH = 2
+ 
++    /** TOUCH_MODE answer of an app that cannot switch between touch and pointer. */
++    const val TOUCH_MODE_CANNOT_SWITCH = 0
++
+     /** Android button codes of the ANDROID message. */
+     const val ANDROID_BACK = 1
+     const val ANDROID_HOME = 2

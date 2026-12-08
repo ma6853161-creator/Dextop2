@@ -50,7 +50,7 @@ index 4410366..de4e290 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
-index 62dfe62..1fe220d 100644
+index 62dfe62..a3ed30d 100644
 --- a/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
 @@ -205,6 +205,9 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
@@ -63,7 +63,20 @@ index 62dfe62..1fe220d 100644
          private var carCompanionInputActive = false
  
          /** Samsung's accessibility input filter cancels alternating phone/virtual touch streams. */
-@@ -13307,6 +13310,28 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
+@@ -1325,9 +1328,9 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
+     private var blackBerryNavigationRepeater: Runnable? = null
+     private val laptopLegendButtons = mutableListOf<Pair<LaptopKeyTextView, String>>()
+     private var targetDisplayId = -1
+-    private var targetWidth = 1920
+-    private var targetHeight = 1080
+-    private var density = 240
++    @Volatile private var targetWidth = 1920
++    @Volatile private var targetHeight = 1080
++    @Volatile private var density = 240
+     private var secureDisplay = false
+     private var showSystemDecorations = false
+     private var autoOnlySession = false
+@@ -13307,6 +13310,137 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
          displayCreationInProgress = false
      }
  
@@ -75,18 +88,127 @@ index 62dfe62..1fe220d 100644
 +     */
 +    internal fun openTabletStreamSource(): moe.n4tsu.dextop.wireless.WirelessDisplaySource? {
 +        if (!active || targetDisplayId < 0 || targetDisplayId == Display.DEFAULT_DISPLAY) return null
-+        runCatching { removeWindow() }
-+            .onFailure { OperationLog.w(this, "TabletStream", "phone window teardown failed", it) }
-+        runCatching { setPhoneNavigationDisabled(false) }
-+            .onFailure { OperationLog.w(this, "TabletStream", "phone navigation restore failed", it) }
 +        return moe.n4tsu.dextop.wireless.WirelessDisplaySource(
 +            this,
 +            targetDisplayId,
 +            targetWidth,
 +            targetHeight,
 +            density,
++            this,
 +            privilegedAccess
 +        ) { stop() }
++    }
++
++    /**
++     * Gives the phone screen back: the desktop keeps running on its own display and the sender
++     * owns the picture. Called only once a session is up, so a failed connection leaves the
++     * desktop exactly as it was, window and all.
++     */
++    internal fun releasePhoneWindowForTablet() {
++        if (!active || targetDisplayId < 0 || targetDisplayId == Display.DEFAULT_DISPLAY) return
++        val finished = java.util.concurrent.CountDownLatch(1)
++        val work = Runnable {
++            runCatching { removeWindow() }
++                .onFailure { OperationLog.w(this, "TabletStream", "phone window teardown failed", it) }
++            runCatching { setPhoneNavigationDisabled(false) }
++                .onFailure { OperationLog.w(this, "TabletStream", "phone navigation restore failed", it) }
++            OperationLog.i(this, "TabletStream", "phone screen handed to the tablet sender")
++            finished.countDown()
++        }
++        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) work.run()
++        else android.os.Handler(android.os.Looper.getMainLooper()).post(work)
++        runCatching { finished.await(2, java.util.concurrent.TimeUnit.SECONDS) }
++    }
++
++    /**
++     * Puts the desktop back on the phone after a stream ends without the user asking for it.
++     * Returns false when the phone window cannot be rebuilt, so the caller can end the session
++     * instead of leaving a desktop that nobody can see.
++     */
++    internal fun restorePhoneWindowForTablet(): Boolean {
++        if (!active || targetDisplayId < 0 || targetDisplayId == Display.DEFAULT_DISPLAY) return false
++        val finished = java.util.concurrent.CountDownLatch(1)
++        val restored = java.util.concurrent.atomic.AtomicBoolean(false)
++        val work = Runnable {
++            restored.set(
++                runCatching {
++                    addWindow()
++                    OperationLog.i(this, "TabletStream", "desktop returned to the phone screen")
++                    true
++                }.getOrElse { error ->
++                    OperationLog.w(this, "TabletStream", "desktop could not return to the phone", error)
++                    false
++                }
++            )
++            finished.countDown()
++        }
++        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) work.run()
++        else android.os.Handler(android.os.Looper.getMainLooper()).post(work)
++        runCatching { finished.await(3, java.util.concurrent.TimeUnit.SECONDS) }
++        return restored.get()
++    }
++
++    /** The desktop metrics this service last worked with. */
++    internal fun desktopMetrics(): Triple<Int, Int, Int> = Triple(targetWidth, targetHeight, density)
++
++    /**
++     * What the desktop display actually is right now, asked of the display itself. A resize is
++     * asynchronous, so the fields above can lag behind it by a frame or two.
++     */
++    @Suppress("DEPRECATION") // getRealSize and getRealMetrics answer on every Android version.
++    internal fun desktopDisplayMetrics(): Triple<Int, Int, Int> {
++        val display = runCatching {
++            getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(targetDisplayId)
++        }.getOrNull()
++        if (display != null) {
++            val size = android.graphics.Point()
++            val metrics = android.util.DisplayMetrics()
++            runCatching {
++                display.getRealSize(size)
++                display.getRealMetrics(metrics)
++            }
++            if (size.x > 0 && size.y > 0) {
++                return Triple(size.x, size.y, metrics.densityDpi.takeIf { it > 0 } ?: density)
++            }
++        }
++        return Triple(targetWidth, targetHeight, density)
++    }
++
++    /**
++     * Sizes the running desktop for the tablet, the way a fold or an external screen resizes it:
++     * the display and its tasks stay, only the metrics change, so apps lay out for the tablet
++     * instead of being a phone layout scaled up. Returns false when the firmware refuses, and the
++     * sender then mirrors the desktop at the size it already has.
++     */
++    internal fun matchTabletDisplay(width: Int, height: Int, densityDpi: Int): Boolean {
++        if (!active || targetDisplayId < 0 || targetDisplayId == Display.DEFAULT_DISPLAY) return false
++        if (width <= 0 || height <= 0 || densityDpi <= 0) return false
++        if (width == targetWidth && height == targetHeight && densityDpi == density) return true
++        val finished = java.util.concurrent.CountDownLatch(1)
++        val applied = java.util.concurrent.atomic.AtomicBoolean(false)
++        val work = Runnable {
++            applied.set(
++                runCatching {
++                    resizeActiveDisplay(
++                        Config(width, height, densityDpi, secureDisplay, showSystemDecorations),
++                        "tablet sender"
++                    )
++                    OperationLog.i(
++                        this, "TabletStream",
++                        "desktop sized for the tablet ${width}x$height/$densityDpi"
++                    )
++                    true
++                }.getOrElse { error ->
++                    OperationLog.w(this, "TabletStream", "desktop resize for the tablet failed", error)
++                    false
++                }
++            )
++            finished.countDown()
++        }
++        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) work.run()
++        else android.os.Handler(android.os.Looper.getMainLooper()).post(work)
++        runCatching { finished.await(3, java.util.concurrent.TimeUnit.SECONDS) }
++        return applied.get()
 +    }
 +
      private fun attachMirror(
@@ -94,10 +216,10 @@ index 62dfe62..1fe220d 100644
          hostHeight: Int,
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt
 new file mode 100644
-index 0000000..fdb1d24
+index 0000000..b50ba01
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,249 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * Pick an XDesk Receiver on the tablet and send the running Dextop desktop to it.
@@ -132,7 +254,15 @@ index 0000000..fdb1d24
 +
 +    override fun onCreate(savedInstanceState: Bundle?) {
 +        super.onCreate(savedInstanceState)
++        if (WirelessDisplayRuntime.isStreaming) {
++            // This screen is a window on the display being sent, so it must not open while a
++            // picture is flowing. The notification carries the Stop action.
++            Toast.makeText(this, "Sending to the tablet. Stop it from the notification.", Toast.LENGTH_LONG).show()
++            finish()
++            return
++        }
 +        setContentView(buildLayout())
++        WirelessDisplayRuntime.attachUi(this)
 +        askForNotifications()
 +    }
 +
@@ -144,10 +274,19 @@ index 0000000..fdb1d24
 +        startDiscovery()
 +    }
 +
-+    override fun onStop() {
-+        super.onStop()
++    override fun onDestroy() {
++        // The listeners stay while the activity is only stopped: backgrounding the app during
++        // pairing must not silently cancel the code the tablet is waiting for.
 +        WirelessDisplayRuntime.stateListener = null
 +        WirelessDisplayRuntime.codeListener = null
++        WirelessDisplayRuntime.detachUi(this)
++        discovery?.stop()
++        discovery = null
++        super.onDestroy()
++    }
++
++    override fun onStop() {
++        super.onStop()
 +        discovery?.stop()
 +        discovery = null
 +    }
@@ -332,10 +471,10 @@ index 0000000..fdb1d24
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayRuntime.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayRuntime.kt
 new file mode 100644
-index 0000000..ed09a21
+index 0000000..6d9f0b6
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayRuntime.kt
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,74 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * The little bit of state the sender screen and the sender service share.
@@ -362,6 +501,28 @@ index 0000000..ed09a21
 +
 +    var stateListener: ((XdeskStreamer.State, String) -> Unit)? = null
 +    var codeListener: ((String, (String?) -> Unit) -> Unit)? = null
++
++    /** The sender screen, while it is open. */
++    @Volatile
++    private var ui: java.lang.ref.WeakReference<android.app.Activity>? = null
++
++    fun attachUi(activity: android.app.Activity) {
++        ui = java.lang.ref.WeakReference(activity)
++    }
++
++    fun detachUi(activity: android.app.Activity) {
++        if (ui?.get() === activity) ui = null
++    }
++
++    /**
++     * Closes the sender screen. It is a window on the display that is being sent, so it has to
++     * be gone before the first frame, or the tablet sees this panel instead of the desktop.
++     */
++    fun dismissUi() {
++        val activity = ui?.get() ?: return
++        ui = null
++        handler.post { runCatching { activity.finishAndRemoveTask() } }
++    }
 +
 +    val isStreaming: Boolean
 +        get() = state == XdeskStreamer.State.STREAMING ||
@@ -390,10 +551,10 @@ index 0000000..ed09a21
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt
 new file mode 100644
-index 0000000..59daf43
+index 0000000..449579a
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,232 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * Keeps the tablet stream alive while the phone is used as a phone.
@@ -415,6 +576,10 @@ index 0000000..59daf43
 +internal class WirelessDisplayService : Service(), XdeskStreamer.Listener {
 +    private var streamer: XdeskStreamer? = null
 +    private var source: WirelessDisplaySource? = null
++    /** True once a picture has actually been sent, so a failed attempt never ends the desktop. */
++    @Volatile private var streamReached = false
++    /** The phone window is handed over once per session, not once per reconnect. */
++    private var phoneTakenOver = false
 +    private var wakeLock: PowerManager.WakeLock? = null
 +    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 +
@@ -426,7 +591,8 @@ index 0000000..59daf43
 +    }
 +
 +    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-+        when (intent?.action) {
++        val action = intent?.action ?: return START_NOT_STICKY
++        when (action) {
 +            ACTION_STOP -> {
 +                stopStream(userStopped = true)
 +                return START_NOT_STICKY
@@ -436,6 +602,8 @@ index 0000000..59daf43
 +                val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
 +                val port = intent.getIntExtra(EXTRA_PORT, XdeskWire.PORT)
 +                val name = intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { host }
++                streamReached = false
++                phoneTakenOver = false
 +                if (host.isBlank()) {
 +                    finishWith("No receiver address")
 +                    return START_NOT_STICKY
@@ -478,6 +646,21 @@ index 0000000..59daf43
 +        WirelessDisplayRuntime.askForCode(receiverName, submit)
 +    }
 +
++    /**
++     * The session is up, so the phone can be handed over: the desktop loses its phone window,
++     * and the sender's own panel is a window on the display being streamed, so it closes and
++     * gives the desktop a moment to redraw before the first frame.
++     */
++    override fun onStreamStarting() {
++        if (!phoneTakenOver) {
++            phoneTakenOver = true
++            runCatching { source?.takeOverPhone() }
++        }
++        streamReached = true
++        WirelessDisplayRuntime.dismissUi()
++        runCatching { Thread.sleep(STREAM_CLEANUP_MS) }
++    }
++
 +    override fun onFinished(reason: String) {
 +        stopStream(userStopped = false, reason = reason)
 +    }
@@ -494,13 +677,20 @@ index 0000000..59daf43
 +            runCatching { running?.release() }
 +            mainHandler.post {
 +                releaseWakeLock()
-+                // The desktop has no window on the phone while it streams, so it ends with the
-+                // stream instead of running invisibly.
-+                running?.endSession()
-+                WirelessDisplayRuntime.publish(
-+                    XdeskStreamer.State.FINISHED,
-+                    reason.ifBlank { if (userStopped) "Stopped" else "" }
-+                )
++                // Only a session that reached the picture took the phone screen away, so only
++                // that one has anything to put back. A failed connection leaves the desktop
++                // untouched, with its window still on the phone.
++                var message = reason.ifBlank { if (userStopped) "Stopped" else "" }
++                if (streamReached) {
++                    val returned = !userStopped && running?.restorePhone() == true
++                    if (returned) {
++                        message = message.ifBlank { "Disconnected" } + ". The desktop is back on the phone."
++                    } else {
++                        running?.endSession()
++                    }
++                }
++                streamReached = false
++                WirelessDisplayRuntime.publish(XdeskStreamer.State.FINISHED, message)
 +                stopForeground(STOP_FOREGROUND_REMOVE)
 +                stopSelf()
 +            }
@@ -527,7 +717,9 @@ index 0000000..59daf43
 +            val manager = getSystemService(PowerManager::class.java) ?: return
 +            val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dextop:wireless-display")
 +            lock.setReferenceCounted(false)
-+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
++            // No timeout: the lock goes when this service stops, and the system drops it if the
++            // process dies. A timeout would silently freeze the picture in a long session.
++            lock.acquire()
 +            wakeLock = lock
 +        }
 +    }
@@ -578,7 +770,7 @@ index 0000000..59daf43
 +        const val EXTRA_NAME = "name"
 +        private const val CHANNEL_ID = "dextop_wireless_display"
 +        private const val NOTIFICATION_ID = 4711
-+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
++        private const val STREAM_CLEANUP_MS = 600L
 +
 +        fun start(context: Context, receiver: XdeskReceiver) {
 +            val intent = Intent(context, WirelessDisplayService::class.java)
@@ -597,14 +789,15 @@ index 0000000..59daf43
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt
 new file mode 100644
-index 0000000..a329c85
+index 0000000..9d701f9
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,112 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
-+ * The running Dextop desktop, seen as a source for the tablet sender: one mirror onto the
-+ * encoder surface, input injected into the same display, and a way to end the session.
++ * The running Dextop desktop, seen as a source for the tablet sender: the desktop is sized for
++ * the tablet, mirrored onto the encoder surface, input is injected into the same display, and
++ * the sender can end the session.
 + */
 +package moe.n4tsu.dextop.wireless
 +
@@ -615,9 +808,10 @@ index 0000000..a329c85
 +internal class WirelessDisplaySource(
 +    private val context: Context,
 +    val displayId: Int,
-+    val width: Int,
-+    val height: Int,
-+    val density: Int,
++    @Volatile var width: Int,
++    @Volatile var height: Int,
++    @Volatile var density: Int,
++    private val mirror: moe.n4tsu.dextop.MirrorService,
 +    private val privilegedAccess: moe.n4tsu.dextop.PrivilegedAccess,
 +    private val onEndSession: () -> Unit
 +) {
@@ -632,12 +826,62 @@ index 0000000..a329c85
 +    }
 +    private val dispatcher by lazy { moe.n4tsu.dextop.InputDispatcher(privilegedAccess) }
 +    private var attached = false
++    /** The desktop as it was before the tablet touched it, so it can be put back. */
++    private val originalMetrics: Triple<Int, Int, Int> = mirror.desktopMetrics()
++
++    /**
++     * Sizes the desktop for the tablet and reports the metrics the desktop has afterwards: the
++     * requested ones when the firmware took the change, the old ones when it refused. The
++     * desktop keeps its tasks either way, so this is a re-layout, not a new session.
++     */
++    @Synchronized
++    fun prepare(width: Int, height: Int, density: Int): Triple<Int, Int, Int> {
++        runCatching { mirror.matchTabletDisplay(width, height, density) }
++        // The metrics come from the display itself, never from what was asked for: a resize that
++        // lands late, or that the firmware refused, must not be assumed to have happened. Poll
++        // until the display reports the size or the budget runs out.
++        val deadline = android.os.SystemClock.elapsedRealtime() + SETTLE_MS
++        var metrics = mirror.desktopDisplayMetrics()
++        while ((metrics.first != width || metrics.second != height) &&
++            android.os.SystemClock.elapsedRealtime() < deadline
++        ) {
++            runCatching { Thread.sleep(POLL_MS) }
++            metrics = mirror.desktopDisplayMetrics()
++        }
++        this.width = metrics.first
++        this.height = metrics.second
++        this.density = metrics.third
++        return Triple(this.width, this.height, this.density)
++    }
++
++    /** Hands the phone screen to the stream. Only a session that reached the picture does this. */
++    fun takeOverPhone() {
++        runCatching { mirror.releasePhoneWindowForTablet() }
++    }
++
++    /** Gives the phone screen back without ending the desktop, if the window can be rebuilt. */
++    fun restorePhone(): Boolean {
++        // Put the desktop back to the size it had before the tablet, or its window would come
++        // back as a 1920x1200 desktop on a phone.
++        runCatching {
++            mirror.matchTabletDisplay(originalMetrics.first, originalMetrics.second, originalMetrics.third)
++        }
++        return runCatching { mirror.restorePhoneWindowForTablet() }.getOrDefault(false)
++    }
 +
 +    /** Mirrors the desktop onto [surface] at the size the receiver asked for. */
 +    @Synchronized
 +    fun attach(surface: Surface, contentWidth: Int, contentHeight: Int, contentDensity: Int) {
 +        release()
-+        backend.attachSurface(displayId, surface, contentWidth, contentHeight, contentWidth, contentHeight, contentDensity)
++        backend.attachSurface(
++            displayId,
++            surface,
++            contentWidth,
++            contentHeight,
++            contentWidth,
++            contentHeight,
++            contentDensity
++        )
 +        attached = true
 +    }
 +
@@ -648,19 +892,25 @@ index 0000000..a329c85
 +        runCatching { backend.releaseLayer() }
 +    }
 +
-+    fun input(pictureWidth: Int, pictureHeight: Int): XdeskInputSink =
-+        DextopDisplayInput(dispatcher, displayId, pictureWidth, pictureHeight)
++    /** Input is mapped in the display's own pixels, whatever size the picture has. */
++    fun input(): XdeskInputSink = DextopDisplayInput(context, dispatcher, displayId, width, height)
 +
 +    fun endSession() {
 +        runCatching { onEndSession() }
 +    }
++
++    private companion object {
++        /** How long a queued resize is given to show up in the display's own metrics. */
++        private const val SETTLE_MS = 1_200L
++        private const val POLL_MS = 50L
++    }
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskDiscovery.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskDiscovery.kt
 new file mode 100644
-index 0000000..9450a15
+index 0000000..d4f277e
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskDiscovery.kt
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,171 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * Finds XDesk Receiver devices that advertise _xdesk-display._tcp on the local network.
@@ -708,7 +958,7 @@ index 0000000..9450a15
 +        if (running) return
 +        val manager = nsdManager
 +        if (manager == null) {
-+            onError("This device has no network service discovery")
++            reportError("This device has no network service discovery")
 +            return
 +        }
 +        running = true
@@ -716,7 +966,7 @@ index 0000000..9450a15
 +        val listener = object : NsdManager.DiscoveryListener {
 +            override fun onDiscoveryStarted(serviceType: String) = Unit
 +            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-+                onError("Could not start discovery (error $errorCode)")
++                reportError("Could not start discovery (error $errorCode)")
 +                stop()
 +            }
 +
@@ -739,8 +989,13 @@ index 0000000..9450a15
 +            manager.discoverServices(XdeskWire.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
 +        }.onFailure {
 +            running = false
-+            onError("Could not start discovery: ${it.describe()}")
++            reportError("Could not start discovery: ${it.describe()}")
 +        }
++    }
++
++    /** NsdManager calls back on its own thread; the screen may only be touched on the main one. */
++    private fun reportError(message: String) {
++        handler.post { onError(message) }
 +    }
 +
 +    fun stop() {
@@ -1017,16 +1272,17 @@ index 0000000..6ffefcc
 +internal fun Throwable.describe(): String = message ?: this::class.java.simpleName
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskInput.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskInput.kt
 new file mode 100644
-index 0000000..6f65d56
+index 0000000..4b2c154
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskInput.kt
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,307 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * Input the receiver sends back: fingers, pointer, keys, text and the Android buttons.
 + */
 +package moe.n4tsu.dextop.wireless
 +
++import android.content.Context
 +import android.os.SystemClock
 +import android.view.InputDevice
 +import android.view.KeyCharacterMap
@@ -1050,10 +1306,12 @@ index 0000000..6f65d56
 +}
 +
 +/**
-+ * Injects into the Dextop desktop display through Dextop's privileged input dispatcher,
-+ * the same route the phone's own gestures and physical mouse use.
++ * Injects into the Dextop desktop display through Dextop's privileged input dispatcher, the same
++ * route the phone's own touchpad uses. The receiver draws its own pointer (input mode 1), so a
++ * click is a touch where that pointer is, and a drag is that touch moving with the pointer.
 + */
 +internal class DextopDisplayInput(
++    private val context: Context,
 +    private val dispatcher: moe.n4tsu.dextop.InputDispatcher,
 +    private val displayId: Int,
 +    private var width: Int,
@@ -1068,6 +1326,8 @@ index 0000000..6f65d56
 +    private var pointerX = width / 2f
 +    private var pointerY = height / 2f
 +    private var pointerButtons = 0
++    private var rejected = 0
++    private var textDropped = 0
 +
 +    fun resize(width: Int, height: Int) {
 +        this.width = width
@@ -1078,6 +1338,11 @@ index 0000000..6f65d56
 +
 +    override fun touch(action: Int, pointerIndex: Int, fingers: List<XdeskFinger>) {
 +        if (fingers.isEmpty()) return
++        // Wheel and right click have no position of their own; they land where the finger was.
++        fingers.getOrNull(pointerIndex.coerceIn(0, fingers.size - 1))?.let { finger ->
++            pointerX = scaleX(finger.x)
++            pointerY = scaleY(finger.y)
++        }
 +        val count = fingers.size
 +        val properties = Array(count) { index ->
 +            MotionEvent.PointerProperties().apply {
@@ -1110,7 +1375,7 @@ index 0000000..6f65d56
 +            1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
 +        )
 +        try {
-+            dispatcher.send(event, displayId)
++            send(event)
 +        } finally {
 +            event.recycle()
 +        }
@@ -1122,24 +1387,21 @@ index 0000000..6f65d56
 +    override fun pointerMove(dx: Int, dy: Int) {
 +        pointerX = (pointerX + dx).coerceIn(0f, (width - 1).toFloat())
 +        pointerY = (pointerY + dy).coerceIn(0f, (height - 1).toFloat())
-+        sendPointer(MotionEvent.ACTION_HOVER_MOVE, 0)
++        if (gestureActive) touchAt(MotionEvent.ACTION_MOVE)
 +    }
 +
 +    override fun pointerPosition(x: Int, y: Int) {
 +        pointerX = scaleX(x)
 +        pointerY = scaleY(y)
-+        sendPointer(MotionEvent.ACTION_HOVER_MOVE, 0)
++        if (gestureActive) touchAt(MotionEvent.ACTION_MOVE)
 +    }
 +
 +    override fun button(button: Int, down: Boolean) {
-+        val androidButton = when (button) {
-+            1 -> MotionEvent.BUTTON_PRIMARY
-+            2 -> MotionEvent.BUTTON_TERTIARY
-+            3 -> MotionEvent.BUTTON_SECONDARY
-+            else -> MotionEvent.BUTTON_PRIMARY
++        when (button) {
++            2 -> mouseButton(MotionEvent.BUTTON_TERTIARY, down)
++            3 -> mouseButton(MotionEvent.BUTTON_SECONDARY, down)
++            else -> touchAt(if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP)
 +        }
-+        pointerButtons = if (down) pointerButtons or androidButton else pointerButtons and androidButton.inv()
-+        sendPointer(if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP, androidButton)
 +    }
 +
 +    override fun scroll(dy: Int, dx: Int) {
@@ -1160,7 +1422,7 @@ index 0000000..6f65d56
 +            0, pointerButtons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
 +        )
 +        try {
-+            dispatcher.send(event, displayId)
++            send(event)
 +        } finally {
 +            event.recycle()
 +        }
@@ -1174,7 +1436,7 @@ index 0000000..6f65d56
 +            125, 126 -> metaDown = down
 +        }
 +        val androidCode = XdeskKeyMap.androidKeyCode(linuxCode)
-+        if (androidCode == KeyEvent.KEYCODE_UNKNOWN) return
++        if (androidCode == KeyEvent.KEYCODE_UNKNOWN || androidCode in BLOCKED_KEYS) return
 +        val meta = XdeskKeyMap.metaStateFor(shiftDown, ctrlDown, altDown, metaDown)
 +        val now = SystemClock.uptimeMillis()
 +        val event = KeyEvent(
@@ -1182,18 +1444,36 @@ index 0000000..6f65d56
 +            if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP,
 +            androidCode, 0, meta
 +        )
-+        dispatcher.send(event, displayId)
++        send(event)
 +    }
 +
 +    override fun text(value: String) {
 +        if (value.isEmpty()) return
 +        val keyboard = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
 +        val now = SystemClock.uptimeMillis()
++        var dropped = 0
 +        for (character in value) {
-+            val events = keyboard.getEvents(charArrayOf(character)) ?: continue
++            val events = keyboard.getEvents(charArrayOf(character))
++            if (events == null) {
++                dropped += 1
++                continue
++            }
 +            for (event in events) {
-+                val stamped = KeyEvent(now, SystemClock.uptimeMillis(), event.action, event.keyCode, event.repeatCount, event.metaState)
-+                dispatcher.send(stamped, displayId)
++                val stamped = KeyEvent(
++                    now, SystemClock.uptimeMillis(), event.action, event.keyCode,
++                    event.repeatCount, event.metaState
++                )
++                send(stamped)
++            }
++        }
++        if (dropped > 0 && textDropped == 0) {
++            textDropped = dropped
++            runCatching {
++                moe.n4tsu.dextop.OperationLog.w(
++                    context,
++                    "TabletInput",
++                    "$dropped characters of the tablet's text cannot be typed with key events"
++                )
 +            }
 +        }
 +    }
@@ -1205,41 +1485,46 @@ index 0000000..6f65d56
 +            else -> return
 +        }
 +        val now = SystemClock.uptimeMillis()
-+        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0)
-+        val up = KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0)
-+        dispatcher.send(down, displayId)
-+        dispatcher.send(up, displayId)
++        send(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
++        send(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0))
 +    }
 +
 +    override fun clipboard(value: String) = Unit
 +
 +    override fun release() {
-+        if (gestureActive) {
-+            gestureActive = false
-+            val now = SystemClock.uptimeMillis()
-+            val properties = MotionEvent.PointerProperties().apply {
-+                id = 0
-+                toolType = MotionEvent.TOOL_TYPE_FINGER
-+            }
-+            val coords = MotionEvent.PointerCoords().apply {
-+                x = pointerX
-+                y = pointerY
-+                pressure = 0f
-+                size = 1f
-+            }
-+            val event = MotionEvent.obtain(
-+                downTime, now, MotionEvent.ACTION_CANCEL, 1, arrayOf(properties), arrayOf(coords),
-+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
-+            )
-+            try {
-+                dispatcher.send(event, displayId)
-+            } finally {
-+                event.recycle()
-+            }
-+        }
++        if (!gestureActive) return
++        touchAt(MotionEvent.ACTION_CANCEL)
 +    }
 +
-+    private fun sendPointer(action: Int, button: Int) {
++    /** A finger where the pointer is: this is what a click on the tablet turns into. */
++    private fun touchAt(action: Int) {
++        val now = SystemClock.uptimeMillis()
++        if (action == MotionEvent.ACTION_DOWN || !gestureActive) downTime = now
++        val properties = MotionEvent.PointerProperties().apply {
++            id = 0
++            toolType = MotionEvent.TOOL_TYPE_FINGER
++        }
++        val coords = MotionEvent.PointerCoords().apply {
++            x = pointerX
++            y = pointerY
++            pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
++            size = 1f
++        }
++        val event = MotionEvent.obtain(
++            downTime, now, action, 1, arrayOf(properties), arrayOf(coords),
++            XdeskKeyMap.metaStateFor(shiftDown, ctrlDown, altDown, metaDown), 0,
++            1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
++        )
++        try {
++            send(event)
++        } finally {
++            event.recycle()
++        }
++        gestureActive = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
++    }
++
++    private fun mouseButton(button: Int, down: Boolean) {
++        pointerButtons = if (down) pointerButtons or button else pointerButtons and button.inv()
 +        val now = SystemClock.uptimeMillis()
 +        val properties = MotionEvent.PointerProperties().apply {
 +            id = 0
@@ -1248,17 +1533,34 @@ index 0000000..6f65d56
 +        val coords = MotionEvent.PointerCoords().apply {
 +            x = pointerX
 +            y = pointerY
-+            pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
++            pressure = if (down) 1f else 0f
 +            size = 1f
 +        }
 +        val event = MotionEvent.obtain(
-+            now, now, action, 1, arrayOf(properties), arrayOf(coords),
-+            0, pointerButtons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, button
++            now, now, if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP, 1,
++            arrayOf(properties), arrayOf(coords), 0, pointerButtons, 1f, 1f, 0, 0,
++            InputDevice.SOURCE_MOUSE, 0
 +        )
 +        try {
-+            dispatcher.send(event, displayId)
++            send(event)
 +        } finally {
 +            event.recycle()
++        }
++    }
++
++    private fun send(event: android.view.InputEvent) {
++        val accepted = runCatching { dispatcher.send(event, displayId) }.getOrDefault(false)
++        if (accepted) return
++        if (rejected < REPORTED_REJECTIONS) {
++            rejected += 1
++            runCatching {
++                moe.n4tsu.dextop.OperationLog.w(
++                    context,
++                    "TabletInput",
++                    "display $displayId refused ${event.javaClass.simpleName} at " +
++                        "${pointerX.toInt()},${pointerY.toInt()} of ${width}x$height"
++                )
++            }
 +        }
 +    }
 +
@@ -1267,6 +1569,19 @@ index 0000000..6f65d56
 +
 +    private fun scaleY(value: Int): Float =
 +        (value.coerceIn(0, 65535) / 65535f) * (height - 1).coerceAtLeast(1)
++
++    private companion object {
++        private const val REPORTED_REJECTIONS = 5
++        /** Keys that belong to the phone, not to the desktop: a tablet must not lock it. */
++        private val BLOCKED_KEYS = setOf(
++            KeyEvent.KEYCODE_POWER,
++            KeyEvent.KEYCODE_SLEEP,
++            KeyEvent.KEYCODE_WAKEUP,
++            KeyEvent.KEYCODE_VOLUME_UP,
++            KeyEvent.KEYCODE_VOLUME_DOWN,
++            KeyEvent.KEYCODE_VOLUME_MUTE
++        )
++    }
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskKeyMap.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskKeyMap.kt
 new file mode 100644
@@ -1364,10 +1679,10 @@ index 0000000..8d15b3a
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt
 new file mode 100644
-index 0000000..eec41fc
+index 0000000..a862b30
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,526 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * Sends the Dextop desktop to an XDesk Receiver: pairing, H.264 frames, and the input the
@@ -1402,6 +1717,8 @@ index 0000000..eec41fc
 +        fun onState(state: State, detail: String)
 +        /** Ask the user for the 4 digits the receiver shows; submit null when they give up. */
 +        fun requestPairingCode(receiverName: String, submit: (String?) -> Unit)
++        /** Called once, right before the first frame: our own screen must leave the stream. */
++        fun onStreamStarting()
 +        fun onFinished(reason: String)
 +    }
 +
@@ -1415,6 +1732,9 @@ index 0000000..eec41fc
 +    @Volatile private var pendingCode: LinkedBlockingQueue<String>? = null
 +    @Volatile private var lastReceivedAt = 0L
 +    @Volatile private var lastSentAt = 0L
++    @Volatile private var failures = 0
++    @Volatile private var streamedOnce = false
++    @Volatile private var pairingAttempted = false
 +    @Volatile private var pictureWidth = 0
 +    @Volatile private var pictureHeight = 0
 +    private var fineScrollX = 0
@@ -1439,11 +1759,13 @@ index 0000000..eec41fc
 +    fun isRunning(): Boolean = running.get()
 +
 +    private fun connectLoop() {
-+        var failures = 0
 +        var reason = "Stopped"
 +        while (running.get()) {
 +            try {
-+                listener.onState(if (failures == 0) State.CONNECTING else State.RECONNECTING, receiver.label)
++                listener.onState(
++                    if (failures == 0) State.CONNECTING else State.RECONNECTING,
++                    receiver.label
++                )
 +                openSocketAndStream()
 +                // A session that ends on its own is worth one more try; the receiver may have restarted.
 +                if (!running.get()) break
@@ -1454,6 +1776,9 @@ index 0000000..eec41fc
 +                }
 +                listener.onState(State.RECONNECTING, "Reconnecting to ${receiver.name}")
 +                Thread.sleep(RECONNECT_DELAY_MS)
++            } catch (error: XdeskClosedByReceiver) {
++                reason = "The tablet closed the session"
++                break
 +            } catch (error: XdeskCancelled) {
 +                reason = "Cancelled"
 +                break
@@ -1461,7 +1786,10 @@ index 0000000..eec41fc
 +                if (!running.get()) break
 +                failures += 1
 +                val message = error.describe()
-+                if (failures >= MAX_ATTEMPTS) {
++                // Retrying after a pairing started would count against the receiver's lockout:
++                // three aborted pairings lock the address out, ten pause pairing for ten minutes.
++                val wouldLockOut = !streamedOnce && pairingAttempted
++                if (failures >= MAX_ATTEMPTS || wouldLockOut) {
 +                    reason = message
 +                    break
 +                }
@@ -1493,6 +1821,7 @@ index 0000000..eec41fc
 +            var codeAttempts = 0
 +            while (result is XdeskHandshakeResult.NeedsCode) {
 +                if (!running.get()) return
++                pairingAttempted = true
 +                listener.onState(State.PAIRING, result.receiverName)
 +                val digits = awaitCode(result.receiverName) ?: throw XdeskCancelled()
 +                if (!running.get()) return
@@ -1522,15 +1851,30 @@ index 0000000..eec41fc
 +        welcome: XdeskWelcome
 +    ) {
 +        if (!welcome.supportsH264) throw IOException("The tablet cannot decode H.264")
-+        var picture = fitPicture(welcome.width, welcome.height)
++        // Resizing the desktop is a main thread round trip of up to four seconds, and the
++        // receiver treats six seconds of silence as a lost connection: feed it a ping first.
++        writer.writeFrame(XdeskWire.MSG_PING, EMPTY)
++        lastSentAt = SystemClock.elapsedRealtime()
++        // Size the desktop for the tablet before anything is drawn, so the picture is the
++        // desktop itself at the tablet's own pixels instead of a phone layout blown up.
++        val wanted = receiverPicture(welcome.width, welcome.height)
++        val metrics = source.prepare(wanted.first, wanted.second, monitorDensity(wanted.first, wanted.second))
++        var picture = fitPicture(metrics.first, metrics.second, welcome.width, welcome.height)
 +        // Capabilities and the input mode go first: the receiver reads them before the picture starts.
 +        writer.writeFrame(XdeskWire.MSG_FEATURES, featuresPayload())
++        // The tablet is the touch screen of the desktop: fingers arrive as TOUCH and are injected
++        // as fingers, so taps and drags are direct and nothing has to draw a pointer.
 +        writer.writeSingleByteMessage(XdeskWire.MSG_INPUT_MODE, XdeskWire.INPUT_MODE_ANDROID_TOUCH)
 +        lastSentAt = SystemClock.elapsedRealtime()
-+        val input = source.input(picture.first, picture.second)
++        val input = source.input()
 +        sink = input
++        listener.onStreamStarting()
 +        startEncoder(picture, writer)
-+        listener.onState(State.STREAMING, "${picture.first}x${picture.second} on ${welcome.receiverName}")
++        // From here a dropped connection is worth reconnecting to; before here it is not, and the
++        // attempt counter starts again so three drops over an hour cannot end the session.
++        streamedOnce = true
++        failures = 0
++        listener.onState(State.STREAMING, describe(picture, metrics, welcome.receiverName))
 +
 +        val watchdog = Thread({ watch(socket, writer) }, "dextop-wireless-watchdog").apply {
 +            isDaemon = true
@@ -1542,7 +1886,8 @@ index 0000000..eec41fc
 +                lastReceivedAt = SystemClock.elapsedRealtime()
 +                when (frame.type) {
 +                    XdeskWire.MSG_PING -> Unit
-+                    XdeskWire.MSG_BYE -> return
++                    // The user closed the receiver: stop, do not reconnect behind their back.
++                    XdeskWire.MSG_BYE -> throw XdeskClosedByReceiver()
 +                    XdeskWire.MSG_KEY_FRAME -> encoder?.requestKeyFrame()
 +                    XdeskWire.MSG_SIZE -> {
 +                        val payload = frame.reader()
@@ -1550,11 +1895,21 @@ index 0000000..eec41fc
 +                        val height = payload.readUnsignedShort()
 +                        payload.readUnsignedShort()
 +                        if (width > 0 && height > 0) {
-+                            val resized = fitPicture(width, height)
++                            // The resize below can take a moment on the main thread; keep the
++                            // receiver's six second silence limit fed while it happens.
++                            writer.writeFrame(XdeskWire.MSG_PING, EMPTY)
++                            lastSentAt = SystemClock.elapsedRealtime()
++                            val nextWanted = receiverPicture(width, height)
++                            val next = source.prepare(
++                                nextWanted.first,
++                                nextWanted.second,
++                                monitorDensity(nextWanted.first, nextWanted.second)
++                            )
++                            val resized = fitPicture(next.first, next.second, width, height)
 +                            if (resized != picture) {
 +                                picture = resized
 +                                restartEncoder(picture, writer)
-+                                (sink as? DextopDisplayInput)?.resize(picture.first, picture.second)
++                                (sink as? DextopDisplayInput)?.resize(next.first, next.second)
 +                                writer.writeSingleByteMessage(
 +                                    XdeskWire.MSG_INPUT_MODE,
 +                                    XdeskWire.INPUT_MODE_ANDROID_TOUCH
@@ -1564,6 +1919,16 @@ index 0000000..eec41fc
 +                        }
 +                    }
 +                    XdeskWire.MSG_TOUCH -> handleTouch(frame)
++                    // The receiver's touch-mode handle: this desktop has one way of taking input,
++                    // so answer "cannot switch" as the protocol asks for such an app.
++                    XdeskWire.MSG_TOUCH_MODE -> {
++                        frame.reader().readUnsignedByte()
++                        writer.writeSingleByteMessage(
++                            XdeskWire.MSG_TOUCH_MODE,
++                            XdeskWire.TOUCH_MODE_CANNOT_SWITCH
++                        )
++                        lastSentAt = SystemClock.elapsedRealtime()
++                    }
 +                    XdeskWire.MSG_POSITION -> {
 +                        val payload = frame.reader()
 +                        sink?.pointerPosition(payload.readUnsignedShort(), payload.readUnsignedShort())
@@ -1724,7 +2089,9 @@ index 0000000..eec41fc
 +    private fun featuresPayload(): ByteArray {
 +        val payload = ByteArrayOutputStream(4)
 +        val out = DataOutputStream(payload)
-+        out.writeInt(XdeskWire.FEATURE_TOUCH or XdeskWire.FEATURE_TOUCH_MODE)
++        out.writeInt(
++            XdeskWire.FEATURE_TOUCH or XdeskWire.FEATURE_TOUCH_MODE or XdeskWire.FEATURE_SCROLL_FINE
++        )
 +        out.flush()
 +        return payload.toByteArray()
 +    }
@@ -1760,13 +2127,37 @@ index 0000000..eec41fc
 +        fineScrollY = 0
 +    }
 +
-+    private fun fitPicture(boxWidth: Int, boxHeight: Int): Pair<Int, Int> {
-+        val sourceWidth = source.width.coerceAtLeast(1)
-+        val sourceHeight = source.height.coerceAtLeast(1)
++    /** The picture the receiver asked for, even and inside what its decoder handles. */
++    private fun receiverPicture(width: Int, height: Int): Pair<Int, Int> {
++        val boxWidth = width.coerceAtLeast(MIN_SHORT_SIDE)
++        val boxHeight = height.coerceAtLeast(MIN_SHORT_SIDE)
++        val scale = minOf(1.0, MAX_LONG_SIDE.toDouble() / maxOf(boxWidth, boxHeight))
++        return even((boxWidth * scale).roundToInt()).coerceAtLeast(MIN_SHORT_SIDE) to
++            even((boxHeight * scale).roundToInt()).coerceAtLeast(MIN_SHORT_SIDE)
++    }
++
++    /**
++     * The density to run the desktop at for a picture this wide: 1920 across is 160 dpi, the
++     * rule XDesk uses for a monitor, so a tablet gets a desktop layout and not a phone one.
++     */
++    private fun monitorDensity(width: Int, height: Int): Int =
++        (maxOf(width, height) / 12).coerceIn(MIN_DENSITY, MAX_DENSITY)
++
++    private fun describe(picture: Pair<Int, Int>, metrics: Triple<Int, Int, Int>, receiver: String): String {
++        val desktop = "${metrics.first}x${metrics.second}"
++        val note = if (metrics.first == picture.first && metrics.second == picture.second) ""
++        else " (desktop $desktop)"
++        return "${picture.first}x${picture.second}$note on $receiver"
++    }
++
++    private fun fitPicture(displayWidth: Int, displayHeight: Int, boxWidth: Int, boxHeight: Int): Pair<Int, Int> {
++        val sourceWidth = displayWidth.coerceAtLeast(1)
++        val sourceHeight = displayHeight.coerceAtLeast(1)
 +        val scale = minOf(
 +            boxWidth.toDouble() / sourceWidth,
 +            boxHeight.toDouble() / sourceHeight,
-+            MAX_LONG_SIDE.toDouble() / maxOf(sourceWidth, sourceHeight)
++            MAX_LONG_SIDE.toDouble() / maxOf(sourceWidth, sourceHeight),
++            1.0
 +        )
 +        var width = even((sourceWidth * scale).roundToInt()).coerceAtLeast(MIN_SHORT_SIDE)
 +        var height = even((sourceHeight * scale).roundToInt()).coerceAtLeast(MIN_SHORT_SIDE)
@@ -1788,13 +2179,16 @@ index 0000000..eec41fc
 +        private const val RECONNECT_DELAY_MS = 2_500L
 +        private const val MAX_ATTEMPTS = 3
 +        private const val MAX_CODE_ATTEMPTS = 3
-+        private const val CODE_TIMEOUT_SECONDS = 120L
++        // The receiver ends a pairing two minutes after it began; answer well inside that.
++        private const val CODE_TIMEOUT_SECONDS = 90L
 +        private const val WATCHDOG_PERIOD_MS = 1_000L
 +        private const val SILENCE_LIMIT_MS = 6_000L
 +        private const val PING_IDLE_MS = 2_000L
 +        private const val FRAME_RATE = 30
 +        private const val MAX_LONG_SIDE = 1920
 +        private const val MIN_SHORT_SIDE = 240
++        private const val MIN_DENSITY = 120
++        private const val MAX_DENSITY = 320
 +        private const val MAX_FINGERS = 10
 +        private const val FINE_SCROLL_UNIT = 120
 +        private const val CANCEL = "\u0000cancel"
@@ -1807,13 +2201,20 @@ index 0000000..eec41fc
 +            private const val serialVersionUID = 1L
 +        }
 +    }
++
++    /** The receiver said BYE, so its user closed the session. */
++    private class XdeskClosedByReceiver : Exception() {
++        private companion object {
++            private const val serialVersionUID = 1L
++        }
++    }
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt
 new file mode 100644
-index 0000000..33a3e30
+index 0000000..fe678db
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,132 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * H.264 from a MediaCodec input surface. The Dextop display is mirrored straight into that
@@ -1853,20 +2254,23 @@ index 0000000..33a3e30
 +            // The receiver shows each frame as it is decoded, so B-frames would only add delay.
 +            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
 +            if (android.os.Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 0)
++            // A desktop that is not moving still has to feed the tablet: without this the encoder
++            // emits nothing after the first frame and a still screen can leave the tablet black.
++            runCatching { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_US) }
 +        }
 +        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-+        var surface: Surface? = null
++        var created: Surface? = null
 +        try {
 +            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-+            surface = encoder.createInputSurface()
++            created = encoder.createInputSurface()
 +            encoder.start()
 +        } catch (error: Throwable) {
-+            runCatching { surface?.release() }
++            runCatching { created?.release() }
 +            runCatching { encoder.release() }
 +            throw error
 +        }
 +        codec = encoder
-+        inputSurface = surface
++        inputSurface = checkNotNull(created) { "The encoder created no input surface" }
 +    }
 +
 +    fun start() {
@@ -1928,7 +2332,8 @@ index 0000000..33a3e30
 +
 +    companion object {
 +        private const val DEQUEUE_TIMEOUT_US = 10_000L
-+        private const val KEYFRAME_SECONDS = 0.25f
++        private const val KEYFRAME_SECONDS = 1.0f
++        private const val REPEAT_FRAME_US = 2_000_000L
 +
 +        /** A modest constant bitrate for a 2016 tablet on Wi-Fi, scaled to the picture size. */
 +        fun bitrateFor(width: Int, height: Int, frameRate: Int): Int {
@@ -1944,10 +2349,10 @@ index 0000000..33a3e30
 +}
 diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt
 new file mode 100644
-index 0000000..ba5e2c5
+index 0000000..c6237b3
 --- /dev/null
 +++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,200 @@
 +/* SPDX-License-Identifier: GPL-3.0-only
 + *
 + * Wire format of the XDesk wireless display protocol, as implemented by the
@@ -2015,6 +2420,7 @@ index 0000000..ba5e2c5
 +    /** FEATURES bits this sender advertises. */
 +    const val FEATURE_TOUCH = 1 shl 5
 +    const val FEATURE_TOUCH_MODE = 1 shl 6
++    const val FEATURE_SCROLL_FINE = 1 shl 4
 +
 +    /** Codec bits a receiver reports in WELCOME. */
 +    const val CODECS_H264 = 1 shl 0
@@ -2027,6 +2433,9 @@ index 0000000..ba5e2c5
 +    const val INPUT_MODE_ANDROID = 0
 +    const val INPUT_MODE_DESKTOP = 1
 +    const val INPUT_MODE_ANDROID_TOUCH = 2
++
++    /** TOUCH_MODE answer of an app that cannot switch between touch and pointer. */
++    const val TOUCH_MODE_CANNOT_SWITCH = 0
 +
 +    /** Android button codes of the ANDROID message. */
 +    const val ANDROID_BACK = 1
