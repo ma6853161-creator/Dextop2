@@ -1,0 +1,2146 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 491ea9f..cc50c4a 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -53,7 +53,7 @@ android {
+     }
+ 
+     defaultConfig {
+-        applicationId = "moe.n4tsu.dextop"
++        applicationId = "moe.n4tsu.dextop.tablet"
+         // Desktop windows and task descriptions require Android 13 or later.
+         minSdk = 33
+         targetSdk = flutter.targetSdkVersion
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index 4410366..de4e290 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -26,6 +26,10 @@
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
++    <!-- Tablet sender: the desktop streams to an XDesk Receiver while the phone stays a phone. -->
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+     <uses-permission android:name="roro.stellar.manager.permission.API_V23" />
+@@ -358,6 +362,22 @@
+         <receiver
+             android:name=".linux.LinuxShortcutInstaller$Status"
+             android:exported="false" />
++        <activity
++            android:name=".wireless.WirelessDisplayActivity"
++            android:label="Dextop Tablet"
++            android:exported="true"
++            android:launchMode="singleTop"
++            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|density|uiMode"
++            android:theme="@android:style/Theme.DeviceDefault.DayNight">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
++        <service
++            android:name=".wireless.WirelessDisplayService"
++            android:exported="false"
++            android:foregroundServiceType="connectedDevice" />
+     </application>
+     <!-- Required to query activities that can process text, see:
+          https://developer.android.com/training/package-visibility and
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
+index 62dfe62..1fe220d 100644
+--- a/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorService.kt
+@@ -205,6 +205,9 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
+         private const val PHONE_NAVIGATION_DISABLE_FLAGS =
+             0x00200000 or 0x00400000 or 0x01000000
+         private var instance: MirrorService? = null
++
++        /** The running desktop service, so the tablet sender can borrow its display. */
++        internal fun activeInstance(): MirrorService? = instance
+         private var carCompanionInputActive = false
+ 
+         /** Samsung's accessibility input filter cancels alternating phone/virtual touch streams. */
+@@ -13307,6 +13310,28 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
+         displayCreationInProgress = false
+     }
+ 
++    /**
++     * Hands the running desktop to the tablet sender. The phone keeps its own screen and its
++     * navigation, and the desktop display and its tasks stay alive without the phone mirror;
++     * the sender mirrors that same display onto its encoder surface. Returns null when there is
++     * no desktop to send.
++     */
++    internal fun openTabletStreamSource(): moe.n4tsu.dextop.wireless.WirelessDisplaySource? {
++        if (!active || targetDisplayId < 0 || targetDisplayId == Display.DEFAULT_DISPLAY) return null
++        runCatching { removeWindow() }
++            .onFailure { OperationLog.w(this, "TabletStream", "phone window teardown failed", it) }
++        runCatching { setPhoneNavigationDisabled(false) }
++            .onFailure { OperationLog.w(this, "TabletStream", "phone navigation restore failed", it) }
++        return moe.n4tsu.dextop.wireless.WirelessDisplaySource(
++            this,
++            targetDisplayId,
++            targetWidth,
++            targetHeight,
++            density,
++            privilegedAccess
++        ) { stop() }
++    }
++
+     private fun attachMirror(
+         hostWidth: Int,
+         hostHeight: Int,
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt
+new file mode 100644
+index 0000000..fdb1d24
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayActivity.kt
+@@ -0,0 +1,232 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Pick an XDesk Receiver on the tablet and send the running Dextop desktop to it.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.app.Activity
++import android.app.AlertDialog
++import android.content.Context
++import android.content.pm.PackageManager
++import android.graphics.Color
++import android.os.Build
++import android.os.Bundle
++import android.text.InputType
++import android.view.Gravity
++import android.view.ViewGroup
++import android.widget.Button
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.TextView
++import android.widget.Toast
++
++internal class WirelessDisplayActivity : Activity() {
++    private lateinit var status: TextView
++    private lateinit var found: LinearLayout
++    private lateinit var scanButton: Button
++    private lateinit var stopButton: Button
++    private lateinit var addressField: EditText
++    private var discovery: XdeskDiscovery? = null
++    private val seen = LinkedHashMap<String, XdeskReceiver>()
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        setContentView(buildLayout())
++        askForNotifications()
++    }
++
++    override fun onStart() {
++        super.onStart()
++        WirelessDisplayRuntime.stateListener = { _, _ -> refreshStatus() }
++        WirelessDisplayRuntime.codeListener = { name, submit -> promptForCode(name, submit) }
++        refreshStatus()
++        startDiscovery()
++    }
++
++    override fun onStop() {
++        super.onStop()
++        WirelessDisplayRuntime.stateListener = null
++        WirelessDisplayRuntime.codeListener = null
++        discovery?.stop()
++        discovery = null
++    }
++
++    private fun buildLayout(): ScrollView {
++        val padding = (16 * resources.displayMetrics.density).toInt()
++        val column = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(padding, padding, padding, padding)
++        }
++
++        column.addView(TextView(this).apply {
++            text = "Dextop on the tablet"
++            textSize = 22f
++        })
++        column.addView(TextView(this).apply {
++            text = "Start the Dextop desktop on this phone first. Then pick the XDesk Receiver running on the tablet. The phone keeps working normally while the desktop is on the tablet."
++            textSize = 14f
++            setPadding(0, padding / 2, 0, padding)
++        })
++
++        status = TextView(this).apply {
++            textSize = 15f
++            setPadding(0, padding / 2, 0, padding / 2)
++        }
++        column.addView(status)
++
++        val row = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER_VERTICAL
++        }
++        addressField = EditText(this).apply {
++            hint = "192.168.1.23"
++            inputType = InputType.TYPE_CLASS_TEXT
++            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
++        }
++        row.addView(addressField)
++        row.addView(Button(this).apply {
++            text = "Connect"
++            setOnClickListener { connectToTypedAddress() }
++        })
++        column.addView(row)
++
++        scanButton = Button(this).apply {
++            text = "Scan the network"
++            setOnClickListener { startDiscovery() }
++        }
++        column.addView(scanButton)
++
++        found = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(0, padding / 2, 0, padding / 2)
++        }
++        column.addView(found)
++
++        stopButton = Button(this).apply {
++            text = "Stop sending"
++            setOnClickListener {
++                WirelessDisplayService.stop(this@WirelessDisplayActivity)
++                Toast.makeText(this@WirelessDisplayActivity, "Stopping", Toast.LENGTH_SHORT).show()
++            }
++        }
++        column.addView(stopButton)
++
++        column.addView(TextView(this).apply {
++            textSize = 13f
++            setTextColor(Color.GRAY)
++            setPadding(0, padding, 0, 0)
++            text = "Stopping the stream also ends the Dextop desktop session on the phone. The tablet app keeps its last picture until you disconnect there."
++        })
++
++        return ScrollView(this).apply { addView(column) }
++    }
++
++    private fun refreshStatus() {
++        val state = WirelessDisplayRuntime.state
++        status.text = when (state) {
++            XdeskStreamer.State.CONNECTING -> "Connecting to ${WirelessDisplayRuntime.receiverLabel}..."
++            XdeskStreamer.State.PAIRING -> "Type the 4-digit code shown on the tablet"
++            XdeskStreamer.State.STREAMING -> "Sending to ${WirelessDisplayRuntime.receiverLabel}: ${WirelessDisplayRuntime.detail}"
++            XdeskStreamer.State.RECONNECTING -> "Reconnecting: ${WirelessDisplayRuntime.detail}"
++            XdeskStreamer.State.FINISHED -> WirelessDisplayRuntime.detail.ifBlank { "Not sending" }
++        }
++        stopButton.isEnabled = WirelessDisplayRuntime.isStreaming
++        scanButton.isEnabled = !WirelessDisplayRuntime.isStreaming
++    }
++
++    private fun startDiscovery() {
++        discovery?.stop()
++        seen.clear()
++        renderReceivers()
++        status.text = "Looking for XDesk Receiver on this network..."
++        discovery = XdeskDiscovery(
++            this,
++            onFound = { receiver ->
++                seen[receiver.name] = receiver
++                renderReceivers()
++            },
++            onLost = { name ->
++                seen.remove(name)
++                renderReceivers()
++            },
++            onError = { message ->
++                status.text = message
++            }
++        ).also { it.start() }
++    }
++
++    private fun renderReceivers() {
++        found.removeAllViews()
++        if (seen.isEmpty()) {
++            found.addView(TextView(this).apply {
++                text = "No receiver found yet. Start XDesk Receiver on the tablet, keep both on the same Wi-Fi, or type its address above."
++                textSize = 13f
++                setTextColor(Color.GRAY)
++            })
++            return
++        }
++        for (receiver in seen.values) {
++            found.addView(Button(this).apply {
++                text = receiver.label
++                setOnClickListener { connect(receiver) }
++            })
++        }
++    }
++
++    private fun connectToTypedAddress() {
++        val typed = addressField.text.toString().trim()
++        if (typed.isEmpty()) {
++            Toast.makeText(this, "Type the address the receiver shows", Toast.LENGTH_SHORT).show()
++            return
++        }
++        val parts = typed.split(":")
++        val host = parts.first()
++        val port = parts.getOrNull(1)?.toIntOrNull() ?: XdeskWire.PORT
++        connect(XdeskReceiver(host, host, port, ""))
++    }
++
++    private fun connect(receiver: XdeskReceiver) {
++        if (WirelessDisplayRuntime.isStreaming) {
++            Toast.makeText(this, "Already sending. Stop first.", Toast.LENGTH_SHORT).show()
++            return
++        }
++        WirelessDisplayService.start(this, receiver)
++        refreshStatus()
++    }
++
++    private fun promptForCode(receiverName: String, submit: (String?) -> Unit) {
++        if (isFinishing || isDestroyed) {
++            submit(null)
++            return
++        }
++        val field = EditText(this).apply {
++            inputType = InputType.TYPE_CLASS_NUMBER
++            hint = "0000"
++        }
++        var answered = false
++        val dialog = AlertDialog.Builder(this)
++            .setTitle("Code on $receiverName")
++            .setMessage("Type the 4 digits the tablet shows.")
++            .setView(field)
++            .setPositiveButton("Pair") { _, _ ->
++                answered = true
++                submit(field.text.toString().trim())
++            }
++            .setNegativeButton("Cancel") { _, _ ->
++                answered = true
++                submit(null)
++            }
++            .setOnCancelListener {
++                if (!answered) submit(null)
++            }
++            .create()
++        dialog.show()
++    }
++
++    private fun askForNotifications() {
++        if (Build.VERSION.SDK_INT < 33) return
++        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
++        runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 4711) }
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayRuntime.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayRuntime.kt
+new file mode 100644
+index 0000000..ed09a21
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayRuntime.kt
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * The little bit of state the sender screen and the sender service share.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.os.Handler
++import android.os.Looper
++
++internal object WirelessDisplayRuntime {
++    private val handler = Handler(Looper.getMainLooper())
++
++    @Volatile
++    var state: XdeskStreamer.State = XdeskStreamer.State.FINISHED
++        private set
++
++    @Volatile
++    var detail: String = ""
++        private set
++
++    @Volatile
++    var receiverLabel: String = ""
++        private set
++
++    var stateListener: ((XdeskStreamer.State, String) -> Unit)? = null
++    var codeListener: ((String, (String?) -> Unit) -> Unit)? = null
++
++    val isStreaming: Boolean
++        get() = state == XdeskStreamer.State.STREAMING ||
++            state == XdeskStreamer.State.CONNECTING ||
++            state == XdeskStreamer.State.RECONNECTING ||
++            state == XdeskStreamer.State.PAIRING
++
++    fun publish(state: XdeskStreamer.State, detail: String, receiverLabel: String = this.receiverLabel) {
++        this.state = state
++        this.detail = detail
++        this.receiverLabel = receiverLabel
++        handler.post { stateListener?.invoke(state, detail) }
++    }
++
++    fun askForCode(receiverName: String, submit: (String?) -> Unit) {
++        handler.post {
++            val listener = codeListener
++            if (listener == null) submit(null) else listener(receiverName, submit)
++        }
++    }
++
++    fun reset() {
++        publish(XdeskStreamer.State.FINISHED, "")
++        receiverLabel = ""
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt
+new file mode 100644
+index 0000000..59daf43
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplayService.kt
+@@ -0,0 +1,201 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Keeps the tablet stream alive while the phone is used as a phone.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.os.Build
++import android.os.IBinder
++import android.os.PowerManager
++
++internal class WirelessDisplayService : Service(), XdeskStreamer.Listener {
++    private var streamer: XdeskStreamer? = null
++    private var source: WirelessDisplaySource? = null
++    private var wakeLock: PowerManager.WakeLock? = null
++    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onCreate() {
++        super.onCreate()
++        createChannel()
++    }
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        when (intent?.action) {
++            ACTION_STOP -> {
++                stopStream(userStopped = true)
++                return START_NOT_STICKY
++            }
++            ACTION_START -> {
++                startForeground(NOTIFICATION_ID, buildNotification("Connecting"), foregroundType())
++                val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
++                val port = intent.getIntExtra(EXTRA_PORT, XdeskWire.PORT)
++                val name = intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { host }
++                if (host.isBlank()) {
++                    finishWith("No receiver address")
++                    return START_NOT_STICKY
++                }
++                if (streamer?.isRunning() == true) {
++                    WirelessDisplayRuntime.publish(XdeskStreamer.State.STREAMING, "Already sending to ${WirelessDisplayRuntime.receiverLabel}")
++                    return START_NOT_STICKY
++                }
++                val running = moe.n4tsu.dextop.MirrorService.activeInstance()?.openTabletStreamSource()
++                if (running == null) {
++                    finishWith("Start the Dextop desktop on the phone first, then send it to the tablet")
++                    return START_NOT_STICKY
++                }
++                source = running
++                acquireWakeLock()
++                WirelessDisplayRuntime.publish(XdeskStreamer.State.CONNECTING, name, name)
++                val sender = XdeskStreamer(this, running, XdeskReceiver(name, host, port, ""), this)
++                streamer = sender
++                sender.start()
++                return START_NOT_STICKY
++            }
++        }
++        return START_NOT_STICKY
++    }
++
++    override fun onDestroy() {
++        stopStream(userStopped = false)
++        super.onDestroy()
++    }
++
++    override fun onState(state: XdeskStreamer.State, detail: String) {
++        WirelessDisplayRuntime.publish(state, detail)
++        val manager = getSystemService(NotificationManager::class.java)
++        runCatching {
++            manager?.notify(NOTIFICATION_ID, buildNotification(describe(state, detail)))
++        }
++    }
++
++    override fun requestPairingCode(receiverName: String, submit: (String?) -> Unit) {
++        WirelessDisplayRuntime.askForCode(receiverName, submit)
++    }
++
++    override fun onFinished(reason: String) {
++        stopStream(userStopped = false, reason = reason)
++    }
++
++    private fun stopStream(userStopped: Boolean, reason: String = "") {
++        val sender = streamer
++        streamer = null
++        val running = source
++        source = null
++        // Socket close, encoder join and the mirror release can take a moment; keep them off the
++        // main thread and come back for the parts that touch the phone's windows.
++        Thread({
++            runCatching { sender?.stop() }
++            runCatching { running?.release() }
++            mainHandler.post {
++                releaseWakeLock()
++                // The desktop has no window on the phone while it streams, so it ends with the
++                // stream instead of running invisibly.
++                running?.endSession()
++                WirelessDisplayRuntime.publish(
++                    XdeskStreamer.State.FINISHED,
++                    reason.ifBlank { if (userStopped) "Stopped" else "" }
++                )
++                stopForeground(STOP_FOREGROUND_REMOVE)
++                stopSelf()
++            }
++        }, "dextop-wireless-teardown").start()
++    }
++
++    private fun finishWith(message: String) {
++        WirelessDisplayRuntime.publish(XdeskStreamer.State.FINISHED, message)
++        stopForeground(STOP_FOREGROUND_REMOVE)
++        stopSelf()
++    }
++
++    private fun describe(state: XdeskStreamer.State, detail: String): String = when (state) {
++        XdeskStreamer.State.CONNECTING -> "Connecting to $detail"
++        XdeskStreamer.State.PAIRING -> "Waiting for the code on the tablet"
++        XdeskStreamer.State.STREAMING -> "Sending the desktop: $detail"
++        XdeskStreamer.State.RECONNECTING -> "Reconnecting: $detail"
++        XdeskStreamer.State.FINISHED -> "Stopped"
++    }
++
++    private fun acquireWakeLock() {
++        if (wakeLock != null) return
++        runCatching {
++            val manager = getSystemService(PowerManager::class.java) ?: return
++            val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dextop:wireless-display")
++            lock.setReferenceCounted(false)
++            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
++            wakeLock = lock
++        }
++    }
++
++    private fun releaseWakeLock() {
++        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
++        wakeLock = null
++    }
++
++    private fun foregroundType(): Int =
++        if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
++
++    private fun buildNotification(text: String): Notification {
++        val open = PendingIntent.getActivity(
++            this, 0,
++            Intent(this, WirelessDisplayActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
++            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
++        )
++        val stop = PendingIntent.getService(
++            this, 1,
++            Intent(this, WirelessDisplayService::class.java).setAction(ACTION_STOP),
++            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
++        )
++        return Notification.Builder(this, CHANNEL_ID)
++            .setContentTitle("Dextop on the tablet")
++            .setContentText(text)
++            .setSmallIcon(android.R.drawable.stat_sys_upload)
++            .setOngoing(true)
++            .setContentIntent(open)
++            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
++            .build()
++    }
++
++    private fun createChannel() {
++        val manager = getSystemService(NotificationManager::class.java) ?: return
++        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
++        val channel = NotificationChannel(CHANNEL_ID, "Tablet display", NotificationManager.IMPORTANCE_LOW)
++        channel.description = "Shows the Dextop desktop being sent to a tablet"
++        channel.setShowBadge(false)
++        manager.createNotificationChannel(channel)
++    }
++
++    companion object {
++        const val ACTION_START = "moe.n4tsu.dextop.wireless.START"
++        const val ACTION_STOP = "moe.n4tsu.dextop.wireless.STOP"
++        const val EXTRA_HOST = "host"
++        const val EXTRA_PORT = "port"
++        const val EXTRA_NAME = "name"
++        private const val CHANNEL_ID = "dextop_wireless_display"
++        private const val NOTIFICATION_ID = 4711
++        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
++
++        fun start(context: Context, receiver: XdeskReceiver) {
++            val intent = Intent(context, WirelessDisplayService::class.java)
++                .setAction(ACTION_START)
++                .putExtra(EXTRA_HOST, receiver.host)
++                .putExtra(EXTRA_PORT, receiver.port)
++                .putExtra(EXTRA_NAME, receiver.name)
++            context.startForegroundService(intent)
++        }
++
++        fun stop(context: Context) {
++            val intent = Intent(context, WirelessDisplayService::class.java).setAction(ACTION_STOP)
++            runCatching { context.startService(intent) }
++        }
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt
+new file mode 100644
+index 0000000..a329c85
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/WirelessDisplaySource.kt
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * The running Dextop desktop, seen as a source for the tablet sender: one mirror onto the
++ * encoder surface, input injected into the same display, and a way to end the session.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.content.Context
++import android.hardware.display.DisplayManager
++import android.view.Surface
++
++internal class WirelessDisplaySource(
++    private val context: Context,
++    val displayId: Int,
++    val width: Int,
++    val height: Int,
++    val density: Int,
++    private val privilegedAccess: moe.n4tsu.dextop.PrivilegedAccess,
++    private val onEndSession: () -> Unit
++) {
++    private val backend by lazy {
++        moe.n4tsu.dextop.DisplayMirrorBackend(
++            context,
++            context.contentResolver,
++            context.getSystemService(DisplayManager::class.java),
++            privilegedAccess,
++            moe.n4tsu.dextop.DesktopEnvironmentRegistry.current()
++        )
++    }
++    private val dispatcher by lazy { moe.n4tsu.dextop.InputDispatcher(privilegedAccess) }
++    private var attached = false
++
++    /** Mirrors the desktop onto [surface] at the size the receiver asked for. */
++    @Synchronized
++    fun attach(surface: Surface, contentWidth: Int, contentHeight: Int, contentDensity: Int) {
++        release()
++        backend.attachSurface(displayId, surface, contentWidth, contentHeight, contentWidth, contentHeight, contentDensity)
++        attached = true
++    }
++
++    @Synchronized
++    fun release() {
++        if (!attached) return
++        attached = false
++        runCatching { backend.releaseLayer() }
++    }
++
++    fun input(pictureWidth: Int, pictureHeight: Int): XdeskInputSink =
++        DextopDisplayInput(dispatcher, displayId, pictureWidth, pictureHeight)
++
++    fun endSession() {
++        runCatching { onEndSession() }
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskDiscovery.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskDiscovery.kt
+new file mode 100644
+index 0000000..9450a15
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskDiscovery.kt
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Finds XDesk Receiver devices that advertise _xdesk-display._tcp on the local network.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.content.Context
++import android.net.nsd.NsdManager
++import android.net.nsd.NsdServiceInfo
++import android.net.wifi.WifiManager
++import android.os.Handler
++import android.os.Looper
++import java.util.concurrent.ConcurrentHashMap
++
++internal data class XdeskReceiver(
++    val name: String,
++    val host: String,
++    val port: Int,
++    val id: String
++) {
++    val label: String get() = if (host.isEmpty()) name else "$name  ($host)"
++}
++
++/**
++ * mDNS discovery. NsdManager allows one resolve at a time, so resolutions are queued;
++ * every listener is unregistered in [stop] so a second scan cannot fail with "listener already in use".
++ */
++internal class XdeskDiscovery(
++    private val context: Context,
++    private val onFound: (XdeskReceiver) -> Unit,
++    private val onLost: (String) -> Unit,
++    private val onError: (String) -> Unit
++) {
++    private val handler = Handler(Looper.getMainLooper())
++    private val nsdManager: NsdManager? = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
++    private val resolved = ConcurrentHashMap<String, XdeskReceiver>()
++    private val pending = ArrayDeque<NsdServiceInfo>()
++    private var resolving = false
++    private var discoveryListener: NsdManager.DiscoveryListener? = null
++    private var resolveListener: NsdManager.ResolveListener? = null
++    private var multicastLock: WifiManager.MulticastLock? = null
++    private var running = false
++
++    fun start() {
++        if (running) return
++        val manager = nsdManager
++        if (manager == null) {
++            onError("This device has no network service discovery")
++            return
++        }
++        running = true
++        acquireMulticastLock()
++        val listener = object : NsdManager.DiscoveryListener {
++            override fun onDiscoveryStarted(serviceType: String) = Unit
++            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
++                onError("Could not start discovery (error $errorCode)")
++                stop()
++            }
++
++            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
++            override fun onDiscoveryStopped(serviceType: String) = Unit
++
++            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
++                if (!serviceInfo.serviceType.startsWith(XdeskWire.MDNS_SERVICE_TYPE)) return
++                enqueueResolve(serviceInfo)
++            }
++
++            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
++                val key = serviceInfo.serviceName
++                resolved.remove(key)
++                handler.post { onLost(key) }
++            }
++        }
++        discoveryListener = listener
++        runCatching {
++            manager.discoverServices(XdeskWire.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
++        }.onFailure {
++            running = false
++            onError("Could not start discovery: ${it.describe()}")
++        }
++    }
++
++    fun stop() {
++        running = false
++        val manager = nsdManager
++        discoveryListener?.let { listener ->
++            runCatching { manager?.stopServiceDiscovery(listener) }
++        }
++        discoveryListener = null
++        resolveListener?.let { listener ->
++            runCatching { manager?.stopServiceResolution(listener) }
++        }
++        resolveListener = null
++        pending.clear()
++        resolving = false
++        releaseMulticastLock()
++        resolved.clear()
++    }
++
++    private fun enqueueResolve(serviceInfo: NsdServiceInfo) {
++        synchronized(pending) {
++            if (pending.any { it.serviceName == serviceInfo.serviceName }) return
++            pending.addLast(serviceInfo)
++        }
++        pumpResolve()
++    }
++
++    private fun pumpResolve() {
++        val manager = nsdManager ?: return
++        val next = synchronized(pending) {
++            if (resolving || pending.isEmpty()) return
++            resolving = true
++            pending.removeFirst()
++        }
++        val listener = object : NsdManager.ResolveListener {
++            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
++                finishResolve()
++            }
++
++            @Suppress("DEPRECATION") // getHost() is the only address source before API 34.
++            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
++                val host = serviceInfo.host?.hostAddress.orEmpty()
++                val receiver = XdeskReceiver(
++                    name = serviceInfo.serviceName,
++                    host = host,
++                    port = if (serviceInfo.port > 0) serviceInfo.port else XdeskWire.PORT,
++                    id = runCatching { serviceInfo.attributes?.get("id")?.toString(Charsets.UTF_8) }
++                        .getOrNull().orEmpty()
++                )
++                if (host.isNotEmpty() && running) {
++                    resolved[serviceInfo.serviceName] = receiver
++                    handler.post { onFound(receiver) }
++                }
++                finishResolve()
++            }
++        }
++        resolveListener = listener
++        @Suppress("DEPRECATION") // registerServiceInfoCallback needs API 34; minSdk is 33.
++        runCatching { manager.resolveService(next, listener) }.onFailure {
++            finishResolve()
++        }
++    }
++
++    private fun finishResolve() {
++        val manager = nsdManager
++        resolveListener?.let { listener -> runCatching { manager?.stopServiceResolution(listener) } }
++        resolveListener = null
++        resolving = false
++        handler.post { pumpResolve() }
++    }
++
++    private fun acquireMulticastLock() {
++        runCatching {
++            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
++            val lock = wifi?.createMulticastLock("dextop-wireless-display")
++            lock?.setReferenceCounted(false)
++            lock?.acquire()
++            multicastLock = lock
++        }
++    }
++
++    private fun releaseMulticastLock() {
++        runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
++        multicastLock = null
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskHandshake.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskHandshake.kt
+new file mode 100644
+index 0000000..6ffefcc
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskHandshake.kt
+@@ -0,0 +1,182 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * HELLO / CHALLENGE / ANSWER / WELCOME / CODE, as receiver/PROTOCOL.md describes.
++ */
++package moe.n4tsu.dextop.wireless
++
++internal sealed class XdeskHandshakeResult {
++    /** The receiver accepted this phone and the stream may start. */
++    data class Ready(val welcome: XdeskWelcome) : XdeskHandshakeResult()
++
++    /** The receiver is showing a 4-digit code and waits for it. */
++    data class NeedsCode(val receiverName: String) : XdeskHandshakeResult()
++
++    /** Another phone holds the receiver. */
++    data class Busy(val receiverName: String) : XdeskHandshakeResult()
++
++    /** The receiver refused, or the exchange was not what the protocol describes. */
++    data class Failed(val reason: String) : XdeskHandshakeResult()
++}
++
++internal data class XdeskWelcome(
++    val receiverId: String,
++    val receiverName: String,
++    /** New token when this connection just paired; empty when an existing token stays in use. */
++    val token: String,
++    val width: Int,
++    val height: Int,
++    val density: Int,
++    val refreshRate: Int,
++    val codecs: Int
++) {
++    val supportsH264: Boolean get() = codecs and XdeskWire.CODECS_H264 != 0
++    val isComputer: Boolean get() = codecs and XdeskWire.CODECS_SENDS_INPUT != 0
++    val isNotAComputer: Boolean get() = codecs and XdeskWire.CODECS_NOT_A_COMPUTER != 0
++}
++
++/**
++ * The phone side of the pairing exchange. Every method runs on the connecting thread with the
++ * socket's handshake timeout in place, so a receiver that stops answering surfaces as IOException.
++ */
++/** What the handshake needs to remember between connections. */
++internal interface XdeskTokens {
++    fun phoneId(): String
++    fun token(receiverId: String): String?
++    fun remember(receiverId: String, token: String)
++    fun forget(receiverId: String)
++}
++
++internal class XdeskHandshake(
++    private val reader: XdeskReader,
++    private val writer: XdeskWriter,
++    private val tokenStore: XdeskTokens
++) {
++    private var phoneId: String = tokenStore.phoneId()
++    private var phoneNonce: String = ""
++
++    /** Sends HELLO and answers the receiver's CHALLENGE. */
++    fun begin(phoneName: String): XdeskHandshakeResult {
++        phoneId = tokenStore.phoneId()
++        phoneNonce = XdeskProof.randomHex(32)
++        writer.writeMagicAndVersion()
++        writer.writeString(phoneId)
++        writer.writeString(phoneName)
++        writer.writeString(phoneNonce)
++
++        val status = reader.readStatus()
++        if (status == XdeskWire.STATUS_VERSION) {
++            return XdeskHandshakeResult.Failed("The receiver speaks another protocol version")
++        }
++        if (status != XdeskWire.STATUS_CHALLENGE) {
++            return XdeskHandshakeResult.Failed("Unexpected handshake status $status")
++        }
++        val receiverId = reader.readString()
++        val receiverName = reader.readString()
++        val receiverNonce = reader.readString()
++        val receiverProof = reader.readString()
++
++        val token = tokenStore.token(receiverId)
++        val answer = if (token != null) {
++            val expected = XdeskProof.proof(token, "receiver", phoneId, receiverId, phoneNonce, receiverNonce)
++            if (expected == receiverProof) {
++                XdeskProof.proof(token, "phone", phoneId, receiverId, phoneNonce, receiverNonce)
++            } else {
++                // The receiver lost or replaced the token: pair again.
++                tokenStore.forget(receiverId)
++                ""
++            }
++        } else {
++            ""
++        }
++        writer.writeString(answer)
++        return readWelcome()
++    }
++
++    /** Sends the 4 digits the receiver shows and reads the answer to them. */
++    fun sendCode(digits: String): XdeskHandshakeResult {
++        writer.writeString(digits)
++        return readWelcome()
++    }
++
++    private fun readWelcome(): XdeskHandshakeResult {
++        val status = reader.readStatus()
++        if (status == XdeskWire.STATUS_VERSION) {
++            return XdeskHandshakeResult.Failed("The receiver speaks another protocol version")
++        }
++        val receiverId = reader.readString()
++        val receiverName = reader.readString()
++        when (status) {
++            XdeskWire.STATUS_OK -> {
++                val token = reader.readString()
++                if (token.isNotEmpty()) tokenStore.remember(receiverId, token)
++                val width = reader.readUnsignedShort()
++                val height = reader.readUnsignedShort()
++                val density = reader.readUnsignedShort()
++                val refreshRate = reader.readUnsignedShort()
++                val codecs = reader.readUnsignedByte()
++                if (width <= 0 || height <= 0) {
++                    return XdeskHandshakeResult.Failed("The receiver asked for an empty picture")
++                }
++                return XdeskHandshakeResult.Ready(
++                    XdeskWelcome(
++                        receiverId = receiverId,
++                        receiverName = receiverName,
++                        token = token,
++                        width = width,
++                        height = height,
++                        density = density,
++                        refreshRate = refreshRate,
++                        codecs = codecs
++                    )
++                )
++            }
++            XdeskWire.STATUS_PAIR -> return XdeskHandshakeResult.NeedsCode(receiverName)
++            XdeskWire.STATUS_BUSY -> return XdeskHandshakeResult.Busy(receiverName)
++            XdeskWire.STATUS_REFUSED -> return XdeskHandshakeResult.Failed(
++                "The receiver refused the pairing. Open the receiver app on the tablet and try again"
++            )
++            else -> return XdeskHandshakeResult.Failed("Unexpected welcome status $status")
++        }
++    }
++}
++
++/** The phone id and the receiver tokens, kept across connections. */
++internal class XdeskTokenStore(
++    private val preferences: android.content.SharedPreferences
++) : XdeskTokens {
++    override fun phoneId(): String {
++        val existing = preferences.getString(KEY_PHONE_ID, null)
++        if (existing != null && existing.length == 32) return existing
++        val created = XdeskProof.randomHex(16)
++        preferences.edit().putString(KEY_PHONE_ID, created).apply()
++        return created
++    }
++
++    override fun token(receiverId: String): String? = preferences.getString("$KEY_TOKEN$receiverId", null)
++
++    override fun remember(receiverId: String, token: String) {
++        preferences.edit().putString("$KEY_TOKEN$receiverId", token).apply()
++    }
++
++    override fun forget(receiverId: String) {
++        preferences.edit().remove("$KEY_TOKEN$receiverId").apply()
++    }
++
++    fun forgetAll() {
++        val editor = preferences.edit()
++        for (key in preferences.all.keys) {
++            if (key.startsWith(KEY_TOKEN)) editor.remove(key)
++        }
++        editor.apply()
++    }
++
++    companion object {
++        private const val KEY_PHONE_ID = "wireless.phone_id"
++        private const val KEY_TOKEN = "wireless.token."
++
++        fun open(context: android.content.Context): XdeskTokenStore =
++            XdeskTokenStore(context.getSharedPreferences("dextop_wireless_display", android.content.Context.MODE_PRIVATE))
++    }
++}
++
++internal fun Throwable.describe(): String = message ?: this::class.java.simpleName
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskInput.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskInput.kt
+new file mode 100644
+index 0000000..6f65d56
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskInput.kt
+@@ -0,0 +1,247 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Input the receiver sends back: fingers, pointer, keys, text and the Android buttons.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.os.SystemClock
++import android.view.InputDevice
++import android.view.KeyCharacterMap
++import android.view.KeyEvent
++import android.view.MotionEvent
++
++internal data class XdeskFinger(val id: Int, val x: Int, val y: Int)
++
++/** Where input from the tablet goes. Coordinates arrive as 0..65535 across and down the picture. */
++internal interface XdeskInputSink {
++    fun touch(action: Int, pointerIndex: Int, fingers: List<XdeskFinger>)
++    fun pointerMove(dx: Int, dy: Int)
++    fun pointerPosition(x: Int, y: Int)
++    fun button(button: Int, down: Boolean)
++    fun scroll(dy: Int, dx: Int)
++    fun key(linuxCode: Int, down: Boolean)
++    fun text(value: String)
++    fun androidButton(code: Int)
++    fun clipboard(value: String)
++    fun release()
++}
++
++/**
++ * Injects into the Dextop desktop display through Dextop's privileged input dispatcher,
++ * the same route the phone's own gestures and physical mouse use.
++ */
++internal class DextopDisplayInput(
++    private val dispatcher: moe.n4tsu.dextop.InputDispatcher,
++    private val displayId: Int,
++    private var width: Int,
++    private var height: Int
++) : XdeskInputSink {
++    private var downTime = 0L
++    private var gestureActive = false
++    private var shiftDown = false
++    private var ctrlDown = false
++    private var altDown = false
++    private var metaDown = false
++    private var pointerX = width / 2f
++    private var pointerY = height / 2f
++    private var pointerButtons = 0
++
++    fun resize(width: Int, height: Int) {
++        this.width = width
++        this.height = height
++        pointerX = pointerX.coerceIn(0f, (width - 1).toFloat())
++        pointerY = pointerY.coerceIn(0f, (height - 1).toFloat())
++    }
++
++    override fun touch(action: Int, pointerIndex: Int, fingers: List<XdeskFinger>) {
++        if (fingers.isEmpty()) return
++        val count = fingers.size
++        val properties = Array(count) { index ->
++            MotionEvent.PointerProperties().apply {
++                id = fingers[index].id
++                toolType = MotionEvent.TOOL_TYPE_FINGER
++            }
++        }
++        val coords = Array(count) { index ->
++            MotionEvent.PointerCoords().apply {
++                x = scaleX(fingers[index].x)
++                y = scaleY(fingers[index].y)
++                pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
++                size = 1f
++            }
++        }
++        val masked = action and MotionEvent.ACTION_MASK
++        var eventAction = masked
++        if (masked == MotionEvent.ACTION_POINTER_DOWN || masked == MotionEvent.ACTION_POINTER_UP) {
++            val index = pointerIndex.coerceIn(0, count - 1)
++            eventAction = masked or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
++        }
++        val now = SystemClock.uptimeMillis()
++        if (masked == MotionEvent.ACTION_DOWN || !gestureActive) {
++            downTime = now
++            gestureActive = true
++        }
++        val event = MotionEvent.obtain(
++            downTime, now, eventAction, count, properties, coords,
++            XdeskKeyMap.metaStateFor(shiftDown, ctrlDown, altDown, metaDown), 0,
++            1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
++        )
++        try {
++            dispatcher.send(event, displayId)
++        } finally {
++            event.recycle()
++        }
++        if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) {
++            gestureActive = false
++        }
++    }
++
++    override fun pointerMove(dx: Int, dy: Int) {
++        pointerX = (pointerX + dx).coerceIn(0f, (width - 1).toFloat())
++        pointerY = (pointerY + dy).coerceIn(0f, (height - 1).toFloat())
++        sendPointer(MotionEvent.ACTION_HOVER_MOVE, 0)
++    }
++
++    override fun pointerPosition(x: Int, y: Int) {
++        pointerX = scaleX(x)
++        pointerY = scaleY(y)
++        sendPointer(MotionEvent.ACTION_HOVER_MOVE, 0)
++    }
++
++    override fun button(button: Int, down: Boolean) {
++        val androidButton = when (button) {
++            1 -> MotionEvent.BUTTON_PRIMARY
++            2 -> MotionEvent.BUTTON_TERTIARY
++            3 -> MotionEvent.BUTTON_SECONDARY
++            else -> MotionEvent.BUTTON_PRIMARY
++        }
++        pointerButtons = if (down) pointerButtons or androidButton else pointerButtons and androidButton.inv()
++        sendPointer(if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP, androidButton)
++    }
++
++    override fun scroll(dy: Int, dx: Int) {
++        if (dy == 0 && dx == 0) return
++        val now = SystemClock.uptimeMillis()
++        val properties = MotionEvent.PointerProperties().apply {
++            id = 0
++            toolType = MotionEvent.TOOL_TYPE_MOUSE
++        }
++        val coords = MotionEvent.PointerCoords().apply {
++            x = pointerX
++            y = pointerY
++            this.setAxisValue(MotionEvent.AXIS_VSCROLL, -dy.toFloat())
++            this.setAxisValue(MotionEvent.AXIS_HSCROLL, dx.toFloat())
++        }
++        val event = MotionEvent.obtain(
++            now, now, MotionEvent.ACTION_SCROLL, 1, arrayOf(properties), arrayOf(coords),
++            0, pointerButtons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
++        )
++        try {
++            dispatcher.send(event, displayId)
++        } finally {
++            event.recycle()
++        }
++    }
++
++    override fun key(linuxCode: Int, down: Boolean) {
++        when (linuxCode) {
++            42, 54 -> shiftDown = down
++            29, 97 -> ctrlDown = down
++            56, 100 -> altDown = down
++            125, 126 -> metaDown = down
++        }
++        val androidCode = XdeskKeyMap.androidKeyCode(linuxCode)
++        if (androidCode == KeyEvent.KEYCODE_UNKNOWN) return
++        val meta = XdeskKeyMap.metaStateFor(shiftDown, ctrlDown, altDown, metaDown)
++        val now = SystemClock.uptimeMillis()
++        val event = KeyEvent(
++            now, now,
++            if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP,
++            androidCode, 0, meta
++        )
++        dispatcher.send(event, displayId)
++    }
++
++    override fun text(value: String) {
++        if (value.isEmpty()) return
++        val keyboard = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
++        val now = SystemClock.uptimeMillis()
++        for (character in value) {
++            val events = keyboard.getEvents(charArrayOf(character)) ?: continue
++            for (event in events) {
++                val stamped = KeyEvent(now, SystemClock.uptimeMillis(), event.action, event.keyCode, event.repeatCount, event.metaState)
++                dispatcher.send(stamped, displayId)
++            }
++        }
++    }
++
++    override fun androidButton(code: Int) {
++        val keyCode = when (code) {
++            XdeskWire.ANDROID_BACK -> KeyEvent.KEYCODE_BACK
++            XdeskWire.ANDROID_HOME -> KeyEvent.KEYCODE_HOME
++            else -> return
++        }
++        val now = SystemClock.uptimeMillis()
++        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0)
++        val up = KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0)
++        dispatcher.send(down, displayId)
++        dispatcher.send(up, displayId)
++    }
++
++    override fun clipboard(value: String) = Unit
++
++    override fun release() {
++        if (gestureActive) {
++            gestureActive = false
++            val now = SystemClock.uptimeMillis()
++            val properties = MotionEvent.PointerProperties().apply {
++                id = 0
++                toolType = MotionEvent.TOOL_TYPE_FINGER
++            }
++            val coords = MotionEvent.PointerCoords().apply {
++                x = pointerX
++                y = pointerY
++                pressure = 0f
++                size = 1f
++            }
++            val event = MotionEvent.obtain(
++                downTime, now, MotionEvent.ACTION_CANCEL, 1, arrayOf(properties), arrayOf(coords),
++                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
++            )
++            try {
++                dispatcher.send(event, displayId)
++            } finally {
++                event.recycle()
++            }
++        }
++    }
++
++    private fun sendPointer(action: Int, button: Int) {
++        val now = SystemClock.uptimeMillis()
++        val properties = MotionEvent.PointerProperties().apply {
++            id = 0
++            toolType = MotionEvent.TOOL_TYPE_MOUSE
++        }
++        val coords = MotionEvent.PointerCoords().apply {
++            x = pointerX
++            y = pointerY
++            pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
++            size = 1f
++        }
++        val event = MotionEvent.obtain(
++            now, now, action, 1, arrayOf(properties), arrayOf(coords),
++            0, pointerButtons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, button
++        )
++        try {
++            dispatcher.send(event, displayId)
++        } finally {
++            event.recycle()
++        }
++    }
++
++    private fun scaleX(value: Int): Float =
++        (value.coerceIn(0, 65535) / 65535f) * (width - 1).coerceAtLeast(1)
++
++    private fun scaleY(value: Int): Float =
++        (value.coerceIn(0, 65535) / 65535f) * (height - 1).coerceAtLeast(1)
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskKeyMap.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskKeyMap.kt
+new file mode 100644
+index 0000000..8d15b3a
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskKeyMap.kt
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * The receiver sends Linux input event codes (linux/input-event-codes.h). Android's KeyEvent
++ * codes are a different numbering, so every key that matters is translated here.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.view.KeyEvent
++
++internal object XdeskKeyMap {
++    private val map = HashMap<Int, Int>(96)
++
++    init {
++        put(1, KeyEvent.KEYCODE_ESCAPE)
++        put(2, KeyEvent.KEYCODE_1); put(3, KeyEvent.KEYCODE_2); put(4, KeyEvent.KEYCODE_3)
++        put(5, KeyEvent.KEYCODE_4); put(6, KeyEvent.KEYCODE_5); put(7, KeyEvent.KEYCODE_6)
++        put(8, KeyEvent.KEYCODE_7); put(9, KeyEvent.KEYCODE_8); put(10, KeyEvent.KEYCODE_9)
++        put(11, KeyEvent.KEYCODE_0)
++        put(12, KeyEvent.KEYCODE_MINUS); put(13, KeyEvent.KEYCODE_EQUALS)
++        put(14, KeyEvent.KEYCODE_DEL); put(15, KeyEvent.KEYCODE_TAB)
++        put(16, KeyEvent.KEYCODE_Q); put(17, KeyEvent.KEYCODE_W); put(18, KeyEvent.KEYCODE_E)
++        put(19, KeyEvent.KEYCODE_R); put(20, KeyEvent.KEYCODE_T); put(21, KeyEvent.KEYCODE_Y)
++        put(22, KeyEvent.KEYCODE_U); put(23, KeyEvent.KEYCODE_I); put(24, KeyEvent.KEYCODE_O)
++        put(25, KeyEvent.KEYCODE_P)
++        put(26, KeyEvent.KEYCODE_LEFT_BRACKET); put(27, KeyEvent.KEYCODE_RIGHT_BRACKET)
++        put(28, KeyEvent.KEYCODE_ENTER)
++        put(29, KeyEvent.KEYCODE_CTRL_LEFT)
++        put(30, KeyEvent.KEYCODE_A); put(31, KeyEvent.KEYCODE_S); put(32, KeyEvent.KEYCODE_D)
++        put(33, KeyEvent.KEYCODE_F); put(34, KeyEvent.KEYCODE_G); put(35, KeyEvent.KEYCODE_H)
++        put(36, KeyEvent.KEYCODE_J); put(37, KeyEvent.KEYCODE_K); put(38, KeyEvent.KEYCODE_L)
++        put(39, KeyEvent.KEYCODE_SEMICOLON); put(40, KeyEvent.KEYCODE_APOSTROPHE)
++        put(41, KeyEvent.KEYCODE_GRAVE); put(42, KeyEvent.KEYCODE_SHIFT_LEFT)
++        put(43, KeyEvent.KEYCODE_BACKSLASH)
++        put(44, KeyEvent.KEYCODE_Z); put(45, KeyEvent.KEYCODE_X); put(46, KeyEvent.KEYCODE_C)
++        put(47, KeyEvent.KEYCODE_V); put(48, KeyEvent.KEYCODE_B); put(49, KeyEvent.KEYCODE_N)
++        put(50, KeyEvent.KEYCODE_M)
++        put(51, KeyEvent.KEYCODE_COMMA); put(52, KeyEvent.KEYCODE_PERIOD); put(53, KeyEvent.KEYCODE_SLASH)
++        put(54, KeyEvent.KEYCODE_SHIFT_RIGHT)
++        put(55, KeyEvent.KEYCODE_STAR); put(56, KeyEvent.KEYCODE_ALT_LEFT)
++        put(57, KeyEvent.KEYCODE_SPACE); put(58, KeyEvent.KEYCODE_CAPS_LOCK)
++        put(59, KeyEvent.KEYCODE_F1); put(60, KeyEvent.KEYCODE_F2); put(61, KeyEvent.KEYCODE_F3)
++        put(62, KeyEvent.KEYCODE_F4); put(63, KeyEvent.KEYCODE_F5); put(64, KeyEvent.KEYCODE_F6)
++        put(65, KeyEvent.KEYCODE_F7); put(66, KeyEvent.KEYCODE_F8); put(67, KeyEvent.KEYCODE_F9)
++        put(68, KeyEvent.KEYCODE_F10)
++        put(69, KeyEvent.KEYCODE_NUM_LOCK); put(70, KeyEvent.KEYCODE_SCROLL_LOCK)
++        put(71, KeyEvent.KEYCODE_NUMPAD_7); put(72, KeyEvent.KEYCODE_NUMPAD_8)
++        put(73, KeyEvent.KEYCODE_NUMPAD_9); put(74, KeyEvent.KEYCODE_NUMPAD_SUBTRACT)
++        put(75, KeyEvent.KEYCODE_NUMPAD_4); put(76, KeyEvent.KEYCODE_NUMPAD_5)
++        put(77, KeyEvent.KEYCODE_NUMPAD_6); put(78, KeyEvent.KEYCODE_NUMPAD_ADD)
++        put(79, KeyEvent.KEYCODE_NUMPAD_1); put(80, KeyEvent.KEYCODE_NUMPAD_2)
++        put(81, KeyEvent.KEYCODE_NUMPAD_3); put(82, KeyEvent.KEYCODE_NUMPAD_0)
++        put(83, KeyEvent.KEYCODE_NUMPAD_DOT)
++        put(87, KeyEvent.KEYCODE_F11); put(88, KeyEvent.KEYCODE_F12)
++        put(96, KeyEvent.KEYCODE_NUMPAD_ENTER); put(97, KeyEvent.KEYCODE_CTRL_RIGHT)
++        put(98, KeyEvent.KEYCODE_NUMPAD_DIVIDE); put(99, KeyEvent.KEYCODE_SYSRQ)
++        put(100, KeyEvent.KEYCODE_ALT_RIGHT)
++        put(102, KeyEvent.KEYCODE_MOVE_HOME); put(103, KeyEvent.KEYCODE_DPAD_UP)
++        put(104, KeyEvent.KEYCODE_PAGE_UP); put(105, KeyEvent.KEYCODE_DPAD_LEFT)
++        put(106, KeyEvent.KEYCODE_DPAD_RIGHT); put(107, KeyEvent.KEYCODE_MOVE_END)
++        put(108, KeyEvent.KEYCODE_DPAD_DOWN); put(109, KeyEvent.KEYCODE_PAGE_DOWN)
++        put(110, KeyEvent.KEYCODE_INSERT); put(111, KeyEvent.KEYCODE_FORWARD_DEL)
++        put(113, KeyEvent.KEYCODE_VOLUME_MUTE); put(114, KeyEvent.KEYCODE_VOLUME_DOWN)
++        put(115, KeyEvent.KEYCODE_VOLUME_UP); put(116, KeyEvent.KEYCODE_POWER)
++        put(119, KeyEvent.KEYCODE_BREAK)
++        put(125, KeyEvent.KEYCODE_META_LEFT); put(126, KeyEvent.KEYCODE_META_RIGHT)
++        put(127, KeyEvent.KEYCODE_SYM)
++        put(139, KeyEvent.KEYCODE_MENU); put(158, KeyEvent.KEYCODE_BACK)
++        put(163, KeyEvent.KEYCODE_MEDIA_NEXT); put(164, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
++        put(165, KeyEvent.KEYCODE_MEDIA_PREVIOUS); put(166, KeyEvent.KEYCODE_MEDIA_STOP)
++        put(172, KeyEvent.KEYCODE_HOME); put(217, KeyEvent.KEYCODE_SEARCH)
++    }
++
++    private fun put(linuxCode: Int, androidCode: Int) {
++        map[linuxCode] = androidCode
++    }
++
++    fun androidKeyCode(linuxCode: Int): Int = map[linuxCode] ?: KeyEvent.KEYCODE_UNKNOWN
++
++    /** Meta state for the modifier keys the receiver holds down. */
++    fun metaStateFor(shift: Boolean, ctrl: Boolean, alt: Boolean, meta: Boolean): Int {
++        var state = 0
++        if (shift) state = state or KeyEvent.META_SHIFT_ON
++        if (ctrl) state = state or KeyEvent.META_CTRL_ON
++        if (alt) state = state or KeyEvent.META_ALT_ON
++        if (meta) state = state or KeyEvent.META_META_ON
++        return state
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt
+new file mode 100644
+index 0000000..eec41fc
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskStreamer.kt
+@@ -0,0 +1,440 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Sends the Dextop desktop to an XDesk Receiver: pairing, H.264 frames, and the input the
++ * receiver sends back. The receiver is the sender's client: the phone always connects to it.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.content.Context
++import android.os.SystemClock
++import java.io.BufferedInputStream
++import java.io.BufferedOutputStream
++import java.io.ByteArrayOutputStream
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.io.IOException
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.util.concurrent.LinkedBlockingQueue
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.math.roundToInt
++
++internal class XdeskStreamer(
++    private val context: Context,
++    private val source: WirelessDisplaySource,
++    private val receiver: XdeskReceiver,
++    private val listener: Listener
++) {
++    internal enum class State { CONNECTING, PAIRING, STREAMING, RECONNECTING, FINISHED }
++
++    internal interface Listener {
++        fun onState(state: State, detail: String)
++        /** Ask the user for the 4 digits the receiver shows; submit null when they give up. */
++        fun requestPairingCode(receiverName: String, submit: (String?) -> Unit)
++        fun onFinished(reason: String)
++    }
++
++    private val running = AtomicBoolean(false)
++    private val tokenStore = XdeskTokenStore.open(context)
++    @Volatile private var worker: Thread? = null
++    @Volatile private var socket: Socket? = null
++    @Volatile private var writer: XdeskWriter? = null
++    @Volatile private var encoder: XdeskVideoEncoder? = null
++    @Volatile private var sink: XdeskInputSink? = null
++    @Volatile private var pendingCode: LinkedBlockingQueue<String>? = null
++    @Volatile private var lastReceivedAt = 0L
++    @Volatile private var lastSentAt = 0L
++    @Volatile private var pictureWidth = 0
++    @Volatile private var pictureHeight = 0
++    private var fineScrollX = 0
++    private var fineScrollY = 0
++
++    fun start() {
++        if (!running.compareAndSet(false, true)) return
++        worker = Thread({ connectLoop() }, "dextop-wireless-session").apply {
++            isDaemon = true
++            start()
++        }
++    }
++
++    fun stop() {
++        if (!running.compareAndSet(true, false)) return
++        pendingCode?.offer(CANCEL)
++        closeSession()
++        worker?.let { if (it !== Thread.currentThread()) runCatching { it.join(1500) } }
++        worker = null
++    }
++
++    fun isRunning(): Boolean = running.get()
++
++    private fun connectLoop() {
++        var failures = 0
++        var reason = "Stopped"
++        while (running.get()) {
++            try {
++                listener.onState(if (failures == 0) State.CONNECTING else State.RECONNECTING, receiver.label)
++                openSocketAndStream()
++                // A session that ends on its own is worth one more try; the receiver may have restarted.
++                if (!running.get()) break
++                failures += 1
++                if (failures >= MAX_ATTEMPTS) {
++                    reason = "The tablet stopped answering"
++                    break
++                }
++                listener.onState(State.RECONNECTING, "Reconnecting to ${receiver.name}")
++                Thread.sleep(RECONNECT_DELAY_MS)
++            } catch (error: XdeskCancelled) {
++                reason = "Cancelled"
++                break
++            } catch (error: Throwable) {
++                if (!running.get()) break
++                failures += 1
++                val message = error.describe()
++                if (failures >= MAX_ATTEMPTS) {
++                    reason = message
++                    break
++                }
++                listener.onState(State.RECONNECTING, message)
++                runCatching { Thread.sleep(RECONNECT_DELAY_MS) }
++            }
++        }
++        running.set(false)
++        closeSession()
++        listener.onState(State.FINISHED, reason)
++        listener.onFinished(reason)
++    }
++
++    private fun openSocketAndStream() {
++        val socket = Socket()
++        this.socket = socket
++        try {
++            socket.tcpNoDelay = true
++            socket.connect(InetSocketAddress(receiver.host, receiver.port), CONNECT_TIMEOUT_MS)
++            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
++            val reader = XdeskReader(DataInputStream(BufferedInputStream(socket.getInputStream())))
++            val writer = XdeskWriter(DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
++            this.writer = writer
++            lastReceivedAt = SystemClock.elapsedRealtime()
++            lastSentAt = lastReceivedAt
++
++            val handshake = XdeskHandshake(reader, writer, tokenStore)
++            var result = handshake.begin(phoneName())
++            var codeAttempts = 0
++            while (result is XdeskHandshakeResult.NeedsCode) {
++                if (!running.get()) return
++                listener.onState(State.PAIRING, result.receiverName)
++                val digits = awaitCode(result.receiverName) ?: throw XdeskCancelled()
++                if (!running.get()) return
++                codeAttempts += 1
++                if (codeAttempts > MAX_CODE_ATTEMPTS) throw IOException("Too many wrong codes")
++                result = handshake.sendCode(digits)
++            }
++            when (result) {
++                is XdeskHandshakeResult.Ready -> Unit
++                is XdeskHandshakeResult.Busy -> throw IOException("${result.receiverName} is showing another phone")
++                is XdeskHandshakeResult.Failed -> throw IOException(result.reason)
++                is XdeskHandshakeResult.NeedsCode -> throw IOException("Pairing did not finish")
++            }
++            val welcome = (result as XdeskHandshakeResult.Ready).welcome
++            // The watchdog owns liveness from here, so a read may wait for the next frame.
++            socket.soTimeout = 0
++            runSession(socket, reader, writer, welcome)
++        } finally {
++            closeSession()
++        }
++    }
++
++    private fun runSession(
++        socket: Socket,
++        reader: XdeskReader,
++        writer: XdeskWriter,
++        welcome: XdeskWelcome
++    ) {
++        if (!welcome.supportsH264) throw IOException("The tablet cannot decode H.264")
++        var picture = fitPicture(welcome.width, welcome.height)
++        // Capabilities and the input mode go first: the receiver reads them before the picture starts.
++        writer.writeFrame(XdeskWire.MSG_FEATURES, featuresPayload())
++        writer.writeSingleByteMessage(XdeskWire.MSG_INPUT_MODE, XdeskWire.INPUT_MODE_ANDROID_TOUCH)
++        lastSentAt = SystemClock.elapsedRealtime()
++        val input = source.input(picture.first, picture.second)
++        sink = input
++        startEncoder(picture, writer)
++        listener.onState(State.STREAMING, "${picture.first}x${picture.second} on ${welcome.receiverName}")
++
++        val watchdog = Thread({ watch(socket, writer) }, "dextop-wireless-watchdog").apply {
++            isDaemon = true
++            start()
++        }
++        try {
++            while (running.get() && !socket.isClosed) {
++                val frame = reader.readFrame()
++                lastReceivedAt = SystemClock.elapsedRealtime()
++                when (frame.type) {
++                    XdeskWire.MSG_PING -> Unit
++                    XdeskWire.MSG_BYE -> return
++                    XdeskWire.MSG_KEY_FRAME -> encoder?.requestKeyFrame()
++                    XdeskWire.MSG_SIZE -> {
++                        val payload = frame.reader()
++                        val width = payload.readUnsignedShort()
++                        val height = payload.readUnsignedShort()
++                        payload.readUnsignedShort()
++                        if (width > 0 && height > 0) {
++                            val resized = fitPicture(width, height)
++                            if (resized != picture) {
++                                picture = resized
++                                restartEncoder(picture, writer)
++                                (sink as? DextopDisplayInput)?.resize(picture.first, picture.second)
++                                writer.writeSingleByteMessage(
++                                    XdeskWire.MSG_INPUT_MODE,
++                                    XdeskWire.INPUT_MODE_ANDROID_TOUCH
++                                )
++                                lastSentAt = SystemClock.elapsedRealtime()
++                            }
++                        }
++                    }
++                    XdeskWire.MSG_TOUCH -> handleTouch(frame)
++                    XdeskWire.MSG_POSITION -> {
++                        val payload = frame.reader()
++                        sink?.pointerPosition(payload.readUnsignedShort(), payload.readUnsignedShort())
++                    }
++                    XdeskWire.MSG_MOVE -> {
++                        val payload = frame.reader()
++                        sink?.pointerMove(payload.readShort().toInt(), payload.readShort().toInt())
++                    }
++                    XdeskWire.MSG_BUTTON -> {
++                        val payload = frame.reader()
++                        sink?.button(payload.readUnsignedByte(), payload.readUnsignedByte() != 0)
++                    }
++                    XdeskWire.MSG_SCROLL -> {
++                        val payload = frame.reader()
++                        sink?.scroll(payload.readShort().toInt(), payload.readShort().toInt())
++                    }
++                    XdeskWire.MSG_SCROLL_FINE -> handleFineScroll(frame)
++                    XdeskWire.MSG_KEY -> {
++                        val payload = frame.reader()
++                        sink?.key(payload.readUnsignedShort(), payload.readUnsignedByte() != 0)
++                    }
++                    XdeskWire.MSG_TEXT -> sink?.text(String(frame.payload, Charsets.UTF_8))
++                    XdeskWire.MSG_ANDROID -> {
++                        val payload = frame.reader()
++                        sink?.androidButton(payload.readUnsignedByte())
++                    }
++                    XdeskWire.MSG_CLIPBOARD -> sink?.clipboard(String(frame.payload, Charsets.UTF_8))
++                    else -> Unit
++                }
++            }
++        } finally {
++            watchdog.interrupt()
++        }
++    }
++
++    private fun handleTouch(frame: XdeskFrame) {
++        val payload = frame.reader()
++        val action = payload.readUnsignedByte()
++        val pointerIndex = payload.readUnsignedByte()
++        val count = payload.readUnsignedByte()
++        if (count <= 0 || count > MAX_FINGERS) return
++        val fingers = ArrayList<XdeskFinger>(count)
++        repeat(count) {
++            val id = payload.readUnsignedByte()
++            val x = payload.readUnsignedShort()
++            val y = payload.readUnsignedShort()
++            fingers.add(XdeskFinger(id, x, y))
++        }
++        sink?.touch(action, pointerIndex, fingers)
++    }
++
++    private fun handleFineScroll(frame: XdeskFrame) {
++        val payload = frame.reader()
++        val dy = payload.readShort().toInt()
++        val dx = payload.readShort().toInt()
++        val phase = payload.readUnsignedByte()
++        fineScrollY += dy
++        fineScrollX += dx
++        val stepsY = fineScrollY / FINE_SCROLL_UNIT
++        val stepsX = fineScrollX / FINE_SCROLL_UNIT
++        fineScrollY -= stepsY * FINE_SCROLL_UNIT
++        fineScrollX -= stepsX * FINE_SCROLL_UNIT
++        if (stepsY != 0 || stepsX != 0) sink?.scroll(stepsY, stepsX)
++        if (phase == 3 || phase == 6) {
++            fineScrollX = 0
++            fineScrollY = 0
++        }
++    }
++
++    private fun watch(socket: Socket, writer: XdeskWriter) {
++        try {
++            while (running.get() && !socket.isClosed) {
++                Thread.sleep(WATCHDOG_PERIOD_MS)
++                val now = SystemClock.elapsedRealtime()
++                if (now - lastReceivedAt > SILENCE_LIMIT_MS) {
++                    runCatching { socket.close() }
++                    return
++                }
++                if (now - lastSentAt > PING_IDLE_MS) {
++                    runCatching {
++                        writer.writeFrame(XdeskWire.MSG_PING, EMPTY)
++                        lastSentAt = SystemClock.elapsedRealtime()
++                    }.onFailure { runCatching { socket.close() } }
++                }
++            }
++        } catch (ignored: InterruptedException) {
++        }
++    }
++
++    private fun startEncoder(picture: Pair<Int, Int>, writer: XdeskWriter) {
++        val width = picture.first
++        val height = picture.second
++        pictureWidth = width
++        pictureHeight = height
++        val created = XdeskVideoEncoder(
++            width = width,
++            height = height,
++            bitrate = XdeskVideoEncoder.bitrateFor(width, height, FRAME_RATE),
++            frameRate = FRAME_RATE,
++            onFormat = { config ->
++                runCatching {
++                    val payload = ByteArrayOutputStream()
++                    val out = DataOutputStream(payload)
++                    out.writeInt(XdeskWire.CODEC_H264)
++                    out.writeShort(width)
++                    out.writeShort(height)
++                    out.flush()
++                    writer.writeFrame(XdeskWire.MSG_VIDEO_FORMAT, payload.toByteArray())
++                    writer.writeFrame(XdeskWire.MSG_VIDEO_FRAME, videoFramePayload(config, 0L, isConfig = true, isKey = false))
++                    lastSentAt = SystemClock.elapsedRealtime()
++                }
++            },
++            onFrame = { data, ptsUs, _, isKey ->
++                runCatching {
++                    writer.writeFrame(
++                        XdeskWire.MSG_VIDEO_FRAME,
++                        videoFramePayload(data, ptsUs, isConfig = false, isKey = isKey)
++                    )
++                    lastSentAt = SystemClock.elapsedRealtime()
++                }.onFailure { runCatching { socket?.close() } }
++            },
++            onFailure = { error ->
++                runCatching { socket?.close() }
++            }
++        )
++        encoder = created
++        created.start()
++        try {
++            source.attach(created.inputSurface, width, height, source.density)
++        } catch (error: Throwable) {
++            encoder = null
++            created.stop()
++            throw error
++        }
++    }
++
++    private fun restartEncoder(picture: Pair<Int, Int>, writer: XdeskWriter) {
++        val previous = encoder
++        encoder = null
++        source.release()
++        previous?.stop()
++        startEncoder(picture, writer)
++    }
++
++    private fun videoFramePayload(data: ByteArray, ptsUs: Long, isConfig: Boolean, isKey: Boolean): ByteArray {
++        val payload = ByteArrayOutputStream(data.size + 9)
++        val out = DataOutputStream(payload)
++        out.writeLong(ptsUs)
++        var flags = 0
++        if (isConfig) flags = flags or 0x1
++        if (isKey) flags = flags or 0x2
++        out.writeByte(flags)
++        out.write(data)
++        out.flush()
++        return payload.toByteArray()
++    }
++
++    private fun featuresPayload(): ByteArray {
++        val payload = ByteArrayOutputStream(4)
++        val out = DataOutputStream(payload)
++        out.writeInt(XdeskWire.FEATURE_TOUCH or XdeskWire.FEATURE_TOUCH_MODE)
++        out.flush()
++        return payload.toByteArray()
++    }
++
++    private fun awaitCode(receiverName: String): String? {
++        val answer = LinkedBlockingQueue<String>()
++        pendingCode = answer
++        try {
++            listener.requestPairingCode(receiverName) { code -> answer.offer(code ?: CANCEL) }
++            val code = answer.poll(CODE_TIMEOUT_SECONDS, TimeUnit.SECONDS) ?: return null
++            if (code == CANCEL) throw XdeskCancelled()
++            return code
++        } finally {
++            pendingCode = null
++        }
++    }
++
++    @Synchronized
++    private fun closeSession() {
++        runCatching { writer?.writeFrame(XdeskWire.MSG_BYE, EMPTY) }
++        writer = null
++        runCatching { socket?.close() }
++        socket = null
++        runCatching { sink?.release() }
++        sink = null
++        val previous = encoder
++        encoder = null
++        source.release()
++        previous?.stop()
++        pictureWidth = 0
++        pictureHeight = 0
++        fineScrollX = 0
++        fineScrollY = 0
++    }
++
++    private fun fitPicture(boxWidth: Int, boxHeight: Int): Pair<Int, Int> {
++        val sourceWidth = source.width.coerceAtLeast(1)
++        val sourceHeight = source.height.coerceAtLeast(1)
++        val scale = minOf(
++            boxWidth.toDouble() / sourceWidth,
++            boxHeight.toDouble() / sourceHeight,
++            MAX_LONG_SIDE.toDouble() / maxOf(sourceWidth, sourceHeight)
++        )
++        var width = even((sourceWidth * scale).roundToInt()).coerceAtLeast(MIN_SHORT_SIDE)
++        var height = even((sourceHeight * scale).roundToInt()).coerceAtLeast(MIN_SHORT_SIDE)
++        if (width > boxWidth) width = even(boxWidth)
++        if (height > boxHeight) height = even(boxHeight)
++        return width to height
++    }
++
++    private fun even(value: Int): Int = if (value % 2 == 0) value else value + 1
++
++    private fun phoneName(): String {
++        val name = runCatching { android.os.Build.MODEL }.getOrNull().orEmpty()
++        return if (name.isBlank()) "Dextop" else "Dextop ($name)"
++    }
++
++    companion object {
++        private const val CONNECT_TIMEOUT_MS = 8_000
++        private const val HANDSHAKE_TIMEOUT_MS = 12_000
++        private const val RECONNECT_DELAY_MS = 2_500L
++        private const val MAX_ATTEMPTS = 3
++        private const val MAX_CODE_ATTEMPTS = 3
++        private const val CODE_TIMEOUT_SECONDS = 120L
++        private const val WATCHDOG_PERIOD_MS = 1_000L
++        private const val SILENCE_LIMIT_MS = 6_000L
++        private const val PING_IDLE_MS = 2_000L
++        private const val FRAME_RATE = 30
++        private const val MAX_LONG_SIDE = 1920
++        private const val MIN_SHORT_SIDE = 240
++        private const val MAX_FINGERS = 10
++        private const val FINE_SCROLL_UNIT = 120
++        private const val CANCEL = "\u0000cancel"
++        private val EMPTY = ByteArray(0)
++    }
++
++    /** The user cancelled pairing; there is nothing to retry. */
++    private class XdeskCancelled : Exception() {
++        private companion object {
++            private const val serialVersionUID = 1L
++        }
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt
+new file mode 100644
+index 0000000..33a3e30
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskVideoEncoder.kt
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * H.264 from a MediaCodec input surface. The Dextop display is mirrored straight into that
++ * surface, so the picture is the desktop itself and never a screen capture.
++ */
++package moe.n4tsu.dextop.wireless
++
++import android.media.MediaCodec
++import android.media.MediaCodecInfo
++import android.media.MediaFormat
++import android.os.Bundle
++import android.view.Surface
++import java.util.concurrent.atomic.AtomicBoolean
++
++internal class XdeskVideoEncoder(
++    val width: Int,
++    val height: Int,
++    val bitrate: Int,
++    val frameRate: Int,
++    private val onFormat: (ByteArray) -> Unit,
++    private val onFrame: (ByteArray, Long, Boolean, Boolean) -> Unit,
++    private val onFailure: (Throwable) -> Unit
++) {
++    private val running = AtomicBoolean(true)
++    private val codec: MediaCodec
++    val inputSurface: Surface
++    private var thread: Thread? = null
++
++    init {
++        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
++            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
++            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
++            setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
++            setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_SECONDS)
++            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
++            setInteger(MediaFormat.KEY_PRIORITY, 0)
++            // The receiver shows each frame as it is decoded, so B-frames would only add delay.
++            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
++            if (android.os.Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 0)
++        }
++        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
++        var surface: Surface? = null
++        try {
++            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
++            surface = encoder.createInputSurface()
++            encoder.start()
++        } catch (error: Throwable) {
++            runCatching { surface?.release() }
++            runCatching { encoder.release() }
++            throw error
++        }
++        codec = encoder
++        inputSurface = surface
++    }
++
++    fun start() {
++        if (thread != null) return
++        thread = Thread({ drain() }, "dextop-wireless-encoder").apply {
++            isDaemon = true
++            start()
++        }
++    }
++
++    fun requestKeyFrame() {
++        if (!running.get()) return
++        runCatching {
++            val parameters = Bundle()
++            parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
++            codec.setParameters(parameters)
++        }
++    }
++
++    fun stop() {
++        if (!running.compareAndSet(true, false)) return
++        runCatching { codec.signalEndOfInputStream() }
++        val worker = thread
++        thread = null
++        if (worker != null && worker !== Thread.currentThread()) runCatching { worker.join(600) }
++        runCatching { codec.stop() }
++        runCatching { codec.release() }
++        runCatching { inputSurface.release() }
++    }
++
++    private fun drain() {
++        val info = MediaCodec.BufferInfo()
++        try {
++            while (running.get()) {
++                val index = codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
++                if (index < 0) continue
++                if (info.size > 0) {
++                    val buffer = codec.getOutputBuffer(index)
++                    if (buffer != null) {
++                        buffer.position(info.offset)
++                        buffer.limit(info.offset + info.size)
++                        val data = ByteArray(info.size)
++                        buffer.get(data)
++                        val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
++                        val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
++                        if (isConfig) {
++                            onFormat(data)
++                        } else if (running.get()) {
++                            onFrame(data, info.presentationTimeUs, false, isKey)
++                        }
++                    }
++                }
++                runCatching { codec.releaseOutputBuffer(index, false) }
++            }
++        } catch (error: Throwable) {
++            if (running.get()) onFailure(error)
++        }
++    }
++
++    companion object {
++        private const val DEQUEUE_TIMEOUT_US = 10_000L
++        private const val KEYFRAME_SECONDS = 0.25f
++
++        /** A modest constant bitrate for a 2016 tablet on Wi-Fi, scaled to the picture size. */
++        fun bitrateFor(width: Int, height: Int, frameRate: Int): Int {
++            val pixels = width.toLong() * height.toLong()
++            val wanted = (pixels * frameRate * BITS_PER_PIXEL).toLong()
++            return wanted.coerceIn(MIN_BITRATE.toLong(), MAX_BITRATE.toLong()).toInt()
++        }
++
++        private const val BITS_PER_PIXEL = 0.09
++        private const val MIN_BITRATE = 1_500_000
++        private const val MAX_BITRATE = 8_000_000
++    }
++}
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt
+new file mode 100644
+index 0000000..ba5e2c5
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/wireless/XdeskWire.kt
+@@ -0,0 +1,196 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ *
++ * Wire format of the XDesk wireless display protocol, as implemented by the
++ * XDesk Receiver app (n2ray/xdesk, receiver/PROTOCOL.md, protocol version 2).
++ * Big-endian throughout; a string is a u16 byte length plus that many UTF-8 bytes.
++ */
++package moe.n4tsu.dextop.wireless
++
++import java.io.ByteArrayInputStream
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.io.IOException
++import javax.crypto.Mac
++import javax.crypto.spec.SecretKeySpec
++
++internal object XdeskWire {
++    const val PORT = 47140
++    const val MDNS_SERVICE_TYPE = "_xdesk-display._tcp"
++    const val VERSION = 2
++
++    /** A string's length is a u16; the receiver rejects anything above 1024 bytes. */
++    const val MAX_STRING_BYTES = 1024
++    const val MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
++
++    val MAGIC = byteArrayOf(0x58, 0x44, 0x53, 0x4B) // "XDSK"
++
++    /** Handshake status byte the receiver sends first. */
++    const val STATUS_CHALLENGE = 5
++    const val STATUS_OK = 0
++    const val STATUS_PAIR = 1
++    const val STATUS_BUSY = 2
++    const val STATUS_VERSION = 3
++    const val STATUS_REFUSED = 4
++
++    /** Message types, phone to receiver. */
++    const val MSG_VIDEO_FORMAT = 1
++    const val MSG_VIDEO_FRAME = 2
++    const val MSG_AUDIO_FORMAT = 3
++    const val MSG_AUDIO_DATA = 4
++    const val MSG_PING = 5
++    const val MSG_BYE = 6
++    const val MSG_FEATURES = 18
++    const val MSG_SETTINGS = 19
++
++    /** Message types, receiver to phone. */
++    const val MSG_SIZE = 7
++    const val MSG_KEY_FRAME = 8
++    const val MSG_POINTER = 10
++    const val MSG_CLIPBOARD = 12
++    const val MSG_INPUT_MODE = 14
++    const val MSG_MOVE = 20
++    const val MSG_BUTTON = 21
++    const val MSG_SCROLL = 22
++    const val MSG_KEY = 23
++    const val MSG_TEXT = 24
++    const val MSG_POSITION = 25
++    const val MSG_ANDROID = 27
++    const val MSG_SCROLL_FINE = 33
++    const val MSG_TOUCH = 34
++    const val MSG_TOUCH_MODE = 35
++
++    const val CODEC_H264 = 0x68323634
++    const val CODEC_H265 = 0x68323635
++
++    /** FEATURES bits this sender advertises. */
++    const val FEATURE_TOUCH = 1 shl 5
++    const val FEATURE_TOUCH_MODE = 1 shl 6
++
++    /** Codec bits a receiver reports in WELCOME. */
++    const val CODECS_H264 = 1 shl 0
++    const val CODECS_H265 = 1 shl 1
++    const val CODECS_MAC = 1 shl 2
++    const val CODECS_NOT_A_COMPUTER = 1 shl 6
++    const val CODECS_SENDS_INPUT = 1 shl 7
++
++    /** INPUT_MODE values the phone sends. */
++    const val INPUT_MODE_ANDROID = 0
++    const val INPUT_MODE_DESKTOP = 1
++    const val INPUT_MODE_ANDROID_TOUCH = 2
++
++    /** Android button codes of the ANDROID message. */
++    const val ANDROID_BACK = 1
++    const val ANDROID_HOME = 2
++}
++
++internal class XdeskFrame(val type: Int, val payload: ByteArray) {
++    fun reader(): DataInputStream = DataInputStream(ByteArrayInputStream(payload))
++}
++
++/** Reads the handshake and framed messages of the protocol. */
++internal class XdeskReader(private val input: DataInputStream) {
++    fun readStatus(): Int = input.readUnsignedByte()
++
++    fun readUnsignedByte(): Int = input.readUnsignedByte()
++
++    fun readUnsignedShort(): Int = input.readUnsignedShort()
++
++    fun readString(): String {
++        val length = input.readUnsignedShort()
++        if (length > XdeskWire.MAX_STRING_BYTES) throw IOException("string too long: $length")
++        val bytes = ByteArray(length)
++        input.readFully(bytes)
++        return String(bytes, Charsets.UTF_8)
++    }
++
++    fun readFrame(): XdeskFrame {
++        val type = input.readUnsignedByte()
++        val length = input.readInt()
++        if (length < 0 || length > XdeskWire.MAX_PAYLOAD_BYTES) throw IOException("bad frame length: $length")
++        val payload = ByteArray(length)
++        input.readFully(payload)
++        return XdeskFrame(type, payload)
++    }
++}
++
++/** Writes the handshake and framed messages. One instance per socket, shared by every thread. */
++internal class XdeskWriter(private val output: DataOutputStream) {
++    @Synchronized
++    fun writeMagicAndVersion() {
++        output.write(XdeskWire.MAGIC)
++        output.writeByte(XdeskWire.VERSION)
++        output.flush()
++    }
++
++    @Synchronized
++    fun writeString(value: String) {
++        val bytes = value.toByteArray(Charsets.UTF_8)
++        if (bytes.size > XdeskWire.MAX_STRING_BYTES) throw IOException("string too long: ${bytes.size}")
++        output.writeShort(bytes.size)
++        output.write(bytes)
++        output.flush()
++    }
++
++    /** A message whose payload is a single u8, still framed like every other message. */
++    @Synchronized
++    fun writeSingleByteMessage(type: Int, value: Int) {
++        writeFrame(type, byteArrayOf(value.toByte()))
++    }
++
++    @Synchronized
++    fun writeFrame(type: Int, payload: ByteArray) {
++        if (payload.size > XdeskWire.MAX_PAYLOAD_BYTES) throw IOException("payload too long: ${payload.size}")
++        output.writeByte(type)
++        output.writeInt(payload.size)
++        output.write(payload)
++        output.flush()
++    }
++
++    @Synchronized
++    fun writeFrame(type: Int, payload: ByteArray, offset: Int, length: Int) {
++        if (length > XdeskWire.MAX_PAYLOAD_BYTES) throw IOException("payload too long: $length")
++        output.writeByte(type)
++        output.writeInt(length)
++        output.write(payload, offset, length)
++        output.flush()
++    }
++}
++
++internal object XdeskProof {
++    private const val ALGORITHM = "HmacSHA256"
++
++    fun hex(bytes: ByteArray): String {
++        val out = StringBuilder(bytes.size * 2)
++        for (byte in bytes) {
++            val value = byte.toInt() and 0xFF
++            out.append(HEX[value ushr 4]).append(HEX[value and 0x0F])
++        }
++        return out.toString()
++    }
++
++    fun randomHex(byteCount: Int): String {
++        val bytes = ByteArray(byteCount)
++        java.security.SecureRandom().nextBytes(bytes)
++        return hex(bytes)
++    }
++
++    /**
++     * HMAC-SHA256 keyed with the pairing token, over the UTF-8 of
++     * "label \n phone id \n receiver id \n phone nonce \n receiver nonce".
++     */
++    fun proof(
++        token: String,
++        label: String,
++        phoneId: String,
++        receiverId: String,
++        phoneNonce: String,
++        receiverNonce: String
++    ): String {
++        val mac = Mac.getInstance(ALGORITHM)
++        mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), ALGORITHM))
++        val message = "$label\n$phoneId\n$receiverId\n$phoneNonce\n$receiverNonce"
++        return hex(mac.doFinal(message.toByteArray(Charsets.UTF_8)))
++    }
++
++    private val HEX = "0123456789abcdef".toCharArray()
++}
